@@ -225,6 +225,20 @@ def normalize_repository(value):
     return f"{host}/{path}" if "." in host else f"ssh://{host}/{path}"
 
 
+def project_repositories(data):
+    if "repository" in data:
+        if "repositories" in data:
+            raise KBError("Cada proyecto admite como máximo uno de los campos repository y repositories.")
+        return [normalize_repository(data["repository"])]
+    values = data.get("repositories", [])
+    if not isinstance(values, list):
+        raise KBError("repositories debe ser una lista de repositorios.")
+    repositories = [normalize_repository(value) for value in values]
+    if len(repositories) != len(set(repositories)):
+        raise KBError("El proyecto tiene repositorios duplicados.")
+    return repositories
+
+
 def parse_config(text):
     if text is None:
         raise KBError("Falta config.yaml.")
@@ -241,7 +255,6 @@ def parse_config(text):
     projects = config.get("projects")
     if not isinstance(projects, dict):
         raise KBError("projects debe ser un mapa de proyectos.")
-    repositories = set()
     for project, data in projects.items():
         if not isinstance(project, str) or not PROJECT_ID.fullmatch(project):
             raise KBError("Hay un identificador de proyecto inválido.")
@@ -250,10 +263,10 @@ def parse_config(text):
             or type(data.get("enabled")) is not bool
         ):
             raise KBError(f"Registro incompleto o inválido para {project}.")
-        repository = normalize_repository(data.get("repository"))
-        if repository in repositories:
-            raise KBError("Hay varios proyectos registrados para el mismo remoto.")
-        repositories.add(repository)
+        try:
+            project_repositories(data)
+        except KBError as error:
+            raise KBError(f"Registro inválido para {project}. {error}") from None
 
     settings = {
         "retrieval": {
@@ -316,12 +329,16 @@ def resolve_project(root, config, path):
             remotes.add(normalize_repository(os.fsdecode(url)))
         except KBError:
             unidentified = True
-    candidates = [
-        project for project, data in config["projects"].items()
-        if normalize_repository(data["repository"]) in remotes
-    ]
-    if candidates and (len(remotes) != 1 or unidentified):
-        raise KBError("Los remotos son ambiguos. Indica el identificador de proyecto explícitamente.")
+    candidates = []
+    if remotes:
+        associations = {
+            project: set(project_repositories(data))
+            for project, data in config["projects"].items()
+        }
+        candidates = [project for project, repositories in associations.items() if remotes <= repositories]
+        partial_match = any(remotes & repositories for repositories in associations.values())
+        if partial_match and (len(candidates) != 1 or unidentified):
+            raise KBError("Los remotos o sus asociaciones son ambiguos. Indica el identificador de proyecto explícitamente.")
     if not remote_urls.stdout:
         local_text = read_text(root, "config.local.yaml")
         if local_text is not None:

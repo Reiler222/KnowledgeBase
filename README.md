@@ -19,7 +19,7 @@ Los ejemplos usan `python3`. Si PyYAML está solo en el entorno virtual, sustitu
 
 ## Registrar un proyecto
 
-Crea el repositorio Git del código o usa uno existente. Desde la raíz de KnowledgeBase, registra el proyecto autorizado y crea sus fichas.
+Desde la raíz de KnowledgeBase, registra el proyecto autorizado y crea sus fichas. Puedes asociarlo a un repositorio Git existente.
 
 ```bash
 .venv/bin/python scripts/knowledge.py project register ejemplo --name 'Juego de ejemplo' --repo mi-cuenta/juego-isometrico
@@ -29,13 +29,25 @@ Crea el repositorio Git del código o usa uno existente. Desde la raíz de Knowl
 
 - `ejemplo` es el ID que usarás en KnowledgeBase. Admite minúsculas, dígitos y guiones.
 - `--name` es el nombre visible. Si lo omites, se usa el ID.
-- `--repo` es obligatorio y apunta al **repositorio del código**. Puedes usar `mi-cuenta/juego-isometrico`, `https://github.com/mi-cuenta/juego-isometrico.git` o `git@github.com:mi-cuenta/juego-isometrico.git`. Para ver la dirección, ejecuta `git remote get-url origin` dentro del repositorio del código.
+- `--repo` es opcional y apunta al **repositorio del código**. Puedes usar `mi-cuenta/juego-isometrico`, `https://github.com/mi-cuenta/juego-isometrico.git` o `git@github.com:mi-cuenta/juego-isometrico.git`. Repite la opción para asociar varios repositorios.
 
 `register` deja el proyecto habilitado en `config.yaml`. `project new` crea las fichas que falten como borradores en `projects/ejemplo/`. Puedes consultar el registro con `project list` o `project show ejemplo`. Si cambias el estado con `project enable` o `project disable`, vuelve a ejecutar `index`. Usa las [plantillas](templates/) para añadir ADR o notas reutilizables.
 
 Anota tareas e ideas futuras en el `TODO.md` del proyecto. `project new` también lo añade a los proyectos existentes que aún carezcan de él.
 
-`project resolve --path /ruta/al/proyecto` identifica el proyecto a partir de sus remotos Git. Si tu repositorio es solo local, registra igualmente un identificador de repositorio con `--repo` y vincula su ruta absoluta en `config.local.yaml`, que Git ignora.
+### Agrupar varios repositorios
+
+Cada toolkit puede seguir en su propio repositorio. Usa un proyecto común en KnowledgeBase para guardar las decisiones y convenciones que comparten. Puedes crearlo sin repositorios y añadirlos a medida que los necesites.
+
+```bash
+.venv/bin/python scripts/knowledge.py project register toolkits --name 'Mis toolkits'
+.venv/bin/python scripts/knowledge.py project add-repo toolkits \
+  --repo mi-cuenta/toolkit-a --repo mi-cuenta/toolkit-b
+```
+
+Consulta un proyecto sin repositorios con su ID, por ejemplo `context --project toolkits`. `project resolve --path /ruta/al/proyecto` solo elige un proyecto cuando sus remotos identifican un registro único. Si un repositorio corresponde tanto a su toolkit como al proyecto común, indica el ID con `--project`. Las entradas anteriores con `repository` siguen siendo válidas.
+
+Para identificar un repositorio Git local sin remotos, vincula su ruta absoluta en `config.local.yaml`, que Git ignora.
 
 ```yaml
 paths:

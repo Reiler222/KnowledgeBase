@@ -17,7 +17,7 @@ import pending
 from records import (
     KBError, PROJECT_ID, PROJECT_TYPES, ROOT, VERIFICATIONS, Document, check_secrets,
     context_eligible, dump_yaml, git, normalize_repository, parse_config, parse_document,
-    read_text, require_project, resolve_project, safe_path, valid_label, write_text, yaml,
+    project_repositories, read_text, require_project, resolve_project, safe_path, valid_label, write_text, yaml,
 )
 from validate import (
     SpanishParser, collect_documents, render_index, require_shared_path, run_validation, working_paths,
@@ -30,7 +30,8 @@ def project_command(root, config, raw, args):
     if action == "list":
         for identifier, data in sorted(projects.items()):
             status = "habilitado" if data["enabled"] else "deshabilitado"
-            print(f"{identifier} · {data['name']} · {status} · {normalize_repository(data['repository'])}")
+            repositories = ", ".join(project_repositories(data)) or "Sin repositorios asociados"
+            print(f"{identifier} · {data['name']} · {status} · {repositories}")
         if not projects:
             print("No hay proyectos registrados.")
         return
@@ -46,18 +47,33 @@ def project_command(root, config, raw, args):
         name = args.name if args.name is not None else identifier
         if not valid_label(name):
             raise KBError("El nombre debe ser un texto de una línea.")
-        repository = normalize_repository(args.repo)
-        projects[identifier] = {"name": name, "repository": repository, "enabled": True}
+        repositories = list(dict.fromkeys(normalize_repository(value) for value in args.repo))
+        projects[identifier] = {"name": name, "repositories": repositories, "enabled": True}
     else:
         data = require_project(config, identifier, enabled=(action == "new"))
         if action == "show":
             status = "habilitado" if data["enabled"] else "deshabilitado"
-            print(f"{identifier} · {data['name']} · {status}\nRepositorio: {normalize_repository(data['repository'])}")
+            print(f"{identifier} · {data['name']} · {status}")
+            repositories = project_repositories(data)
+            if repositories:
+                label = "Repositorio" if len(repositories) == 1 else "Repositorios"
+                print(f"{label}: {', '.join(repositories)}")
+            else:
+                print("Sin repositorios asociados.")
             return
         if action == "new":
             create_project_files(root, config, identifier)
             return
-        data["enabled"] = action == "enable"
+        if action == "add-repo":
+            repositories = project_repositories(data)
+            updated_repositories = list(dict.fromkeys([*repositories, *map(normalize_repository, args.repo)]))
+            if updated_repositories == repositories:
+                print("Los repositorios indicados ya están asociados al proyecto.")
+                return
+            data.pop("repository", None)
+            data["repositories"] = updated_repositories
+        else:
+            data["enabled"] = action == "enable"
     updated = dump_yaml(config)
     parse_config(updated)
     if updated != raw:
@@ -302,8 +318,11 @@ def build_parser():
     project.add_parser("list", help="lista los proyectos registrados")
     register = project.add_parser("register", help="registra un proyecto autorizado")
     register.add_argument("project", metavar="PROJECT_ID")
-    register.add_argument("--repo", required=True, metavar="REPOSITORY", help="remoto Git asociado")
+    register.add_argument("--repo", action="append", default=[], metavar="REPOSITORY", help="remoto Git asociado, opción repetible")
     register.add_argument("--name", metavar="NAME", help="nombre visible del proyecto")
+    add_repo = project.add_parser("add-repo", help="asocia repositorios a un proyecto registrado")
+    add_repo.add_argument("project", metavar="PROJECT_ID")
+    add_repo.add_argument("--repo", action="append", required=True, metavar="REPOSITORY", help="remoto Git asociado, opción repetible")
     for action, description in {
         "show": "consulta un proyecto", "enable": "habilita un proyecto",
         "disable": "deshabilita un proyecto", "new": "crea las fichas iniciales disponibles",

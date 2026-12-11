@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from records import KBError, normalize_repository, read_yaml, render_document
+from records import KBError, dump_yaml, normalize_repository, read_yaml, render_document
 
 
 class KnowledgeBaseTests(unittest.TestCase):
@@ -114,7 +114,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.register(repo="git@github.com:Example-User/Demo.git")
         self.assertIn("demo", self.cli("project", "list", cwd=self.temp).stdout)
         self.assertIn("example-user/demo", self.cli("project", "show", "demo").stdout)
-        self.cli("project", "register", "alias", "--repo", "example-user/demo", ok=False)
+        self.cli("project", "register", "demo", "--repo", "example-user/otro", ok=False)
         external = self.temp / "carpeta con otro nombre"
         external.mkdir()
         self.git("init", "-q", cwd=external)
@@ -130,7 +130,12 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("project", "resolve", "--path", str(external))
 
     def test_local_project_mapping_only_without_remotes(self):
-        self.register()
+        self.cli("project", "register", "demo")
+        self.assertIn("Sin repositorios asociados", self.cli("project", "show", "demo").stdout)
+        self.cli("project", "new", "demo")
+        self.assertIn("project.demo.context", self.cli(
+            "show", "project.demo.context", "--project", "demo", "--include-unverified",
+        ).stdout)
         external = self.temp / "copia auxiliar"
         external.mkdir()
         self.git("init", "-q", cwd=external)
@@ -138,6 +143,42 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(self.cli("project", "resolve", "--path", str(external)).stdout.strip(), "demo")
         self.git("remote", "add", "origin", "https://github.com/example-user/otro.git", cwd=external)
         self.cli("project", "resolve", "--path", str(external), ok=False)
+
+    def test_multi_repository_registration_and_resolution(self):
+        self.cli("project", "register", "toolkits", "--repo", "https://github.com/example-user/uno.git",
+                 "--repo", "git@github.com:example-user/dos.git")
+        self.cli("project", "add-repo", "toolkits", "--repo", "example-user/tres")
+        listing = self.cli("project", "list").stdout
+        for repository in ("uno", "dos", "tres"):
+            self.assertIn(f"example-user/{repository}", listing)
+            checkout = self.temp / repository
+            checkout.mkdir()
+            self.git("init", "-q", cwd=checkout)
+            self.git("remote", "add", "origin", f"git@github.com:example-user/{repository}.git", cwd=checkout)
+            self.assertEqual(self.cli("project", "resolve", "--path", str(checkout)).stdout, "toolkits\n")
+
+        self.register("individual", "example-user/tres")
+        shared_checkout = self.temp / "tres"
+        result = self.cli("project", "resolve", "--path", str(shared_checkout), ok=False)
+        self.assertIn("ambiguos", result.stderr)
+        self.git("remote", "add", "otro", "git@github.com:example-user/dos.git", cwd=shared_checkout)
+        self.assertEqual(self.cli("project", "resolve", "--path", str(shared_checkout)).stdout, "toolkits\n")
+
+    def test_legacy_repository_can_be_extended_without_duplicates(self):
+        path = self.repo / "config.yaml"
+        config = read_yaml(path.read_text())
+        config["projects"]["demo"] = {
+            "name": "Demo", "enabled": True, "repository": "git@github.com:Example-User/Demo.git",
+        }
+        path.write_text(dump_yaml(config))
+        self.assertIn("Repositorio: example-user/demo", self.cli("project", "show", "demo").stdout)
+        self.cli("project", "add-repo", "demo", "--repo", "example-user/dos", "--repo", "example-user/tres")
+        updated = path.read_text()
+        data = read_yaml(updated)["projects"]["demo"]
+        self.assertNotIn("repository", data)
+        self.assertEqual(data["repositories"], ["example-user/demo", "example-user/dos", "example-user/tres"])
+        self.cli("project", "add-repo", "demo", "--repo", "https://github.com/example-user/dos.git")
+        self.assertEqual(path.read_text(), updated)
 
     def test_project_file_creation_does_not_replace_content(self):
         self.register()
