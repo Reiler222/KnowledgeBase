@@ -1,0 +1,32 @@
+version: 1
+
+scope:
+  mode: authorized-code-projects-only
+  default_allow: false
+
+projects: {}
+
+retrieval:
+  mode: selective
+  max_documents: 3
+  max_chars: 6000
+  reuse_session_context: true
+  automatic_full_context: false
+  automatic_refresh: false
+  allow_explicit_override: true
+  include_unverified: false
+  include_pending: false
+
+acquisition:
+  mode: significant_milestones
+  automatic_session_summary: false
+  additional_llm_calls: false
+
+publication:
+  minimum_interval_days: 7
+  require_authorization: true
+  automatic_commit: false
+  automatic_push: false
+  automatic_pull_request: false
+  max_open_pull_requests: 1
+  commits_per_batch: 1

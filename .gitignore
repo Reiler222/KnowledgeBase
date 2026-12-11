@@ -1,0 +1,15 @@
+.obsidian/
+.pending/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+config.local.yaml
+.env
+.env.*
+.aws/
+*.py[cod]
+*.tmp
+*.swp
+*~
+.DS_Store

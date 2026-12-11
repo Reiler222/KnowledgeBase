@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+root=$(git rev-parse --show-toplevel) || {
+    printf '%s\n' 'Error: no se pudo localizar KnowledgeBase para validar el commit.' >&2
+    exit 1
+}
+cd "$root"
+python=${KNOWLEDGEBASE_PYTHON:-}
+if [ -z "$python" ]; then
+    if [ -d .venv ]; then
+        python=./.venv/bin/python
+    else
+        python=python3
+    fi
+fi
+if ! command -v "$python" >/dev/null 2>&1; then
+    printf '%s\n' 'Error: no se encuentra el intérprete Python del hook. Ejecuta scripts/setup.sh o revisa KNOWLEDGEBASE_PYTHON.' >&2
+    exit 1
+fi
+if [ ! -f scripts/validate.py ]; then
+    printf '%s\n' 'Error: falta scripts/validate.py en el directorio de trabajo.' >&2
+    exit 1
+fi
+exec "$python" -B scripts/validate.py --staged

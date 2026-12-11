@@ -1,0 +1,430 @@
+"""Pruebas locales con datos y repositorios sintéticos."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from records import KBError, normalize_repository, read_yaml, render_document
+
+
+class KnowledgeBaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="pruebas-kb-")
+        self.addCleanup(temporary.cleanup)
+        self.temp = Path(temporary.name)
+        self.repo = self.temp / "KnowledgeBase de prueba"
+        self.repo.mkdir()
+        self.env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Pruebas",
+            "GIT_AUTHOR_EMAIL": "pruebas@example.invalid",
+            "GIT_COMMITTER_NAME": "Pruebas",
+            "GIT_COMMITTER_EMAIL": "pruebas@example.invalid",
+            "KNOWLEDGEBASE_PYTHON": sys.executable,
+        }
+        for path in (".gitignore", "config.yaml", "requirements.txt"):
+            shutil.copy2(ROOT / path, self.repo / path)
+        for directory in ("scripts", "templates", ".githooks"):
+            shutil.copytree(
+                ROOT / directory, self.repo / directory, ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        self.git("init", "-q")
+        self.cli("index")
+
+    def execute(self, *args, cwd=None, ok=True, stdin=None):
+        result = subprocess.run(
+            args, cwd=cwd or self.repo, env=self.env, input=stdin,
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    def cli(self, *args, **kwargs):
+        return self.execute(sys.executable, "-B", str(self.repo / "scripts/knowledge.py"), *args, **kwargs)
+
+    def git(self, *args, **kwargs):
+        return self.execute("git", *args, **kwargs)
+
+    def write(self, path, text):
+        output = self.repo / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        return output
+
+    def register(self, project="demo", repo="example-user/demo"):
+        self.cli("project", "register", project, "--repo", repo)
+
+    def document(self, path="knowledge/notas.md", identifier="knowledge.notas", project="demo", **metadata):
+        data = {
+            "id": identifier, "title": "Cámara isométrica", "type": "knowledge",
+            "projects": [project], "updated": "2026-12-11", "status": "active",
+            "verification": "confirmed",
+            "sources": [{"type": "test", "reference": "Prueba de integración de cámara"}],
+            "tags": ["renderizado"],
+        }
+        body = metadata.pop("body", "Las capas estáticas se agrupan.")
+        return self.write(path, render_document({**data, **metadata}, body))
+
+    def add(self, candidate="camara", target="knowledge/camara.md", proposal="Renderizar desde una cámara fija.", **kwargs):
+        args = (
+            "--id", candidate, "--project", "demo", "--target", target, "--title", "Cámara fija",
+            "--text", proposal, "--source-type", "test", "--source", "Prueba de cámara",
+            "--reason", "Decisión reutilizable", "--verification", "confirmed",
+        )
+        extra = ("--replace",) if kwargs.pop("replace", False) else ()
+        return self.cli("pending", "add", *args, *extra, **kwargs)
+
+    def approval(self, *extra):
+        result = self.cli("pending", "consolidate", "--dry-run", *extra)
+        return re.search(r"Huella del lote: ([a-f0-9]{64})", result.stdout)[1], result.stdout
+
+    def stage_valid_repo(self):
+        self.cli("index")
+        self.git("add", "--all")
+
+    def test_normalize_remote(self):
+        for remote in (
+            "Example-User/Demo", "git@github.com:Example-User/Demo.git",
+            "https://github.com/Example-User/Demo/", "ssh://git@github.com:22/Example-User/Demo.git",
+            "ssh://git@ssh.github.com:443/Example-User/Demo.git",
+        ):
+            self.assertEqual(normalize_repository(remote), "example-user/demo")
+        self.assertEqual(
+            normalize_repository("ssh://git@git.example.invalid/Group/Repo.git"),
+            normalize_repository("https://git.example.invalid/Group/Repo.git"),
+        )
+        for remote in ("file:///tmp/Repo", "https://" + "name:synthetic@github.com/owner/repo", "../Repo"):
+            with self.assertRaises(KBError):
+                normalize_repository(remote)
+
+    def test_register_list_show_resolve_and_disable(self):
+        self.register(repo="git@github.com:Example-User/Demo.git")
+        self.assertIn("demo", self.cli("project", "list", cwd=self.temp).stdout)
+        self.assertIn("example-user/demo", self.cli("project", "show", "demo").stdout)
+        self.cli("project", "register", "alias", "--repo", "example-user/demo", ok=False)
+        external = self.temp / "carpeta con otro nombre"
+        external.mkdir()
+        self.git("init", "-q", cwd=external)
+        self.git("remote", "add", "origin", "https://github.com/example-user/demo.git", cwd=external)
+        self.assertEqual(self.cli("project", "resolve", "--path", str(external)).stdout, "demo\n")
+        self.git("remote", "add", "otro", "git@github.com:example-user/otro.git", cwd=external)
+        self.assertIn("ambiguos", self.cli("project", "resolve", "--path", str(external), ok=False).stderr)
+        self.git("remote", "remove", "otro", cwd=external)
+        self.cli("project", "disable", "demo")
+        self.assertIn("deshabilitado", self.cli("project", "show", "demo").stdout)
+        self.cli("project", "resolve", "--path", str(external), ok=False)
+        self.cli("project", "enable", "demo")
+        self.cli("project", "resolve", "--path", str(external))
+
+    def test_local_project_mapping_only_without_remotes(self):
+        self.register()
+        external = self.temp / "copia auxiliar"
+        external.mkdir()
+        self.git("init", "-q", cwd=external)
+        self.write("config.local.yaml", f"paths:\n  demo: '{external}'\n")
+        self.assertEqual(self.cli("project", "resolve", "--path", str(external)).stdout.strip(), "demo")
+        self.git("remote", "add", "origin", "https://github.com/example-user/otro.git", cwd=external)
+        self.cli("project", "resolve", "--path", str(external), ok=False)
+
+    def test_project_file_creation_does_not_replace_content(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        folder = self.repo / "projects/demo"
+        self.assertEqual(
+            {path.name for path in folder.glob("*.md")},
+            {"CONTEXT.md", "ARCHITECTURE.md", "STATUS.md", "ROADMAP.md", "CONVENTIONS.md", "TODO.md"},
+        )
+        self.assertIn("project.demo.todo", (folder / "TODO.md").read_text())
+        self.cli("show", "project.demo.todo", ok=False)
+        self.assertIn("Tareas e ideas", self.cli("show", "project.demo.todo", "--include-unverified").stdout)
+        entry = folder / "CONTEXT.md"
+        self.assertIn("project.demo.context", entry.read_text())
+        entry.write_text(entry.read_text() + "\nInformación adicional.\n")
+        self.cli("project", "new", "demo")
+        self.assertIn("Información adicional.", entry.read_text())
+        self.cli("index")
+        self.cli("validate")
+
+    def test_unauthorized_project_never_exposes_knowledge(self):
+        self.document()
+        self.cli("search", "cámara", "--project", "demo", ok=False)
+        self.cli("show", "knowledge.notas", ok=False)
+        self.add(ok=False)
+        self.cli("project", "new", "demo", ok=False)
+        self.register()
+        other = self.temp / "proyecto desconocido"
+        other.mkdir()
+        self.git("init", "-q", cwd=other)
+        self.cli("show", "knowledge.notas", cwd=other, ok=False)
+        self.cli("project", "disable", "demo")
+        self.cli("context", "--project", "demo", ok=False)
+        self.cli("show", "knowledge.notas", ok=False)
+        self.add(ok=False)
+        self.cli("index")
+        self.cli("validate")
+
+    def test_parsing_validation_and_duplicate_ids(self):
+        self.register()
+        from records import parse_document
+        config = read_yaml((self.repo / "config.yaml").read_text())
+        path = self.document()
+        doc = parse_document("knowledge/notas.md", path.read_text(), config)
+        self.assertEqual(doc.id, "knowledge.notas")
+        self.assertEqual(doc.body, "Las capas estáticas se agrupan.")
+        for invalid in (
+            path.read_text().replace("status: active", "status: active\nstatus: draft"),
+            path.read_text().replace("status: active", "status: inexistente"),
+            path.read_text().replace("2026-12-11", "2026-02-31"),
+            path.read_text().replace("type: test", "type: assistant"),
+            path.read_text().replace("projects:", "proyectos:"),
+        ):
+            with self.assertRaises(KBError):
+                parse_document("knowledge/notas.md", invalid, config)
+        self.document("knowledge/duplicado.md")
+        self.assertIn("duplicado", self.cli("validate", ok=False).stderr)
+        self.cli("index", ok=False)
+        self.cli("show", "knowledge.notas", ok=False)
+
+    def test_validate_references_and_relative_links(self):
+        self.register()
+        self.document("knowledge/nota con espacios.md", "knowledge.nota")
+        self.document(related=["knowledge.nota"], body="[Nota](nota%20con%20espacios.md#encabezado)")
+        self.cli("index")
+        self.cli("validate")
+        self.document(
+            related=["knowledge.ausente"],
+            body="[Incorrecto](../ausente.md)\n[Exterior](https://example.invalid/sin-conexion)\n"
+            "[Referencia]: falta.md\n\n" + chr(96) * 3 + "\n[Ignorado](ejemplo.md)\n" + chr(96) * 3,
+        )
+        result = self.cli("validate", ok=False)
+        self.assertIn("referencia interna", result.stderr)
+        self.assertIn("ausente.md", result.stderr)
+        self.assertIn("falta.md", result.stderr)
+        self.assertNotIn("ejemplo.md", result.stderr)
+        self.assertNotIn("sin-conexion", result.stderr)
+
+    def test_filtering_and_text_search(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        self.document(identifier="knowledge.activo")
+        self.document("knowledge/otro.md", "knowledge.otro", "otro")
+        self.document("knowledge/borrador.md", "knowledge.borrador", verification="unverified", status="draft")
+        self.document("knowledge/disputado.md", "knowledge.disputado", verification="disputed")
+        self.document("knowledge/archivado.md", "knowledge.archivado", status="archived")
+        self.document(
+            "projects/demo/decisions/antiguo.md", "knowledge.sustituido", type="adr", status="deprecated",
+            decision_status="superseded",
+        )
+        self.document("knowledge/etiqueta.md", "knowledge.tecnica", title="Técnica", tags=["renderizado"])
+        self.assertIn("knowledge.tecnica", self.cli("search", "renderizado", "--project", "demo").stdout)
+        self.assertIn("knowledge.activo", self.cli("search", "CAPAS", "--project", "demo").stdout)
+        output = self.cli("search", "camara isometrica", "--project", "demo").stdout
+        self.assertIn("knowledge.activo", output)
+        for excluded in ("otro", "borrador", "disputado", "archivado", "sustituido"):
+            self.assertNotIn(f"[knowledge.{excluded}]", output)
+        self.assertIn("knowledge.borrador", self.cli(
+            "show", "knowledge.borrador", "--include-unverified",
+        ).stdout)
+
+    def test_retrieval_limits_include_metadata_and_notice(self):
+        self.register()
+        for index in range(5):
+            self.document(f"knowledge/nota-{index}.md", f"knowledge.nota-{index}")
+        result = self.cli("context", "--project", "demo").stdout
+        self.assertEqual(result.count("[knowledge."), 3)
+        self.assertIn("omitió", result)
+        self.document("knowledge/nota-0.md", "knowledge.nota-0", body="A" * 8000)
+        for limit in (1, 60, 130, 300, 6000):
+            output = self.cli("context", "--project", "demo", "--max-chars", str(limit)).stdout
+            self.assertLessEqual(len(output), limit)
+            self.assertIn("…", output)
+        config = self.repo / "config.yaml"
+        config.write_text(config.read_text().replace("max_documents: 3", "max_documents: 1").replace(
+            "max_chars: 6000", "max_chars: 240",
+        ).replace("allow_explicit_override: true", "allow_explicit_override: false"))
+        result = self.cli("context", "--project", "demo").stdout
+        self.assertLessEqual(len(result), 240)
+        self.assertEqual(result.count("[knowledge."), 1)
+        self.cli("context", "--project", "demo", "--max-chars", "9000", ok=False)
+
+    def test_index_deterministic_and_check_read_only(self):
+        self.register()
+        self.document("knowledge/z.md", "knowledge.z")
+        self.document("knowledge/a con espacio.md", "knowledge.a")
+        before = (self.repo / "INDEX.md").read_bytes()
+        self.cli("index", "--check", ok=False)
+        self.assertEqual((self.repo / "INDEX.md").read_bytes(), before)
+        self.cli("index")
+        after = (self.repo / "INDEX.md").read_text()
+        self.assertLess(after.index("knowledge.a"), after.index("knowledge.z"))
+        self.assertIn("a%20con%20espacio.md", after)
+        self.cli("index")
+        self.cli("index", "--check")
+        self.assertEqual((self.repo / "INDEX.md").read_text(), after)
+
+    def test_prevent_traversal_and_symbolic_paths(self):
+        self.register()
+        self.cli("project", "new", "../fuera", ok=False)
+        self.add(target="knowledge/../../fuera.md", ok=False)
+        self.add(target="knowledge/venv/nota.md", ok=False)
+        self.add(candidate="../fuera", ok=False)
+        outside = self.temp / "fuera"
+        outside.mkdir()
+        (self.repo / "knowledge").symlink_to(outside, target_is_directory=True)
+        self.add(ok=False)
+        (self.repo / "projects").symlink_to(outside, target_is_directory=True)
+        self.cli("project", "new", "demo", ok=False)
+        (self.repo / ".pending").symlink_to(outside, target_is_directory=True)
+        self.cli("pending", "list", ok=False)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_pending_candidates_deduplicate_and_do_not_leak_into_context(self):
+        self.register()
+        self.add()
+        duplicate = self.add(candidate="duplicado")
+        self.assertIn("Ya existe", duplicate.stdout)
+        self.assertEqual(len(list((self.repo / ".pending").glob("*.yaml"))), 1)
+        self.assertIn("camara", self.cli("pending", "list").stdout)
+        self.assertIn("Prueba de cámara", self.cli("pending", "review").stdout)
+        self.cli("show", "pending.camara", ok=False)
+        self.assertIn("sin consolidar", self.cli("show", "pending.camara", "--include-pending").stdout)
+        self.assertNotIn("cámara fija", self.cli("context", "--project", "demo").stdout)
+        self.add(proposal="Comparar dos perspectivas.", ok=False)
+        self.add(proposal="Comparar dos perspectivas.", replace=True)
+        self.assertIn("dos perspectivas", self.cli("pending", "review").stdout)
+        self.git("check-ignore", "--quiet", ".pending/camara.yaml")
+        self.cli("project", "disable", "demo")
+        self.add(ok=False)
+        self.assertNotIn("dos perspectivas", self.cli("pending", "review").stdout)
+
+    def test_consolidation_dry_run_approval_and_retry(self):
+        self.register()
+        self.add()
+        self.add(candidate="otra", target="knowledge/perspectiva.md", proposal="Limitar la perspectiva.")
+        before = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
+        approval, diff = self.approval()
+        self.assertIn("knowledge/camara.md", diff)
+        self.assertIn("INDEX.md", diff)
+        self.cli("pending", "consolidate", "--approve", "huella-inválida", ok=False)
+        after = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
+        self.assertEqual(after, before)
+        self.cli("pending", "consolidate", "--approve", approval)
+        self.assertIn("cámara fija", self.cli("show", "knowledge.camara").stdout)
+        self.cli("validate")
+        self.assertTrue((self.repo / ".pending/camara.yaml").exists())
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+
+    def test_consolidation_stale_or_conflicting_proposals(self):
+        self.register()
+        existing = self.document()
+        self.add(target="knowledge/notas.md")
+        older_hash, _ = self.approval()
+        self.add(candidate="otro", target="knowledge/notas.md", proposal="Usar otra cámara.")
+        result = self.cli("pending", "consolidate", "--dry-run", ok=False)
+        self.assertIn("dos propuestas", result.stderr)
+        existing.write_text(existing.read_text() + "\nModificación intermedia.\n")
+        result = self.cli("pending", "consolidate", "--id", "camara", "--approve", older_hash, ok=False)
+        self.assertIn("ha cambiado", result.stderr)
+        self.assertNotIn("Renderizar desde", existing.read_text())
+
+    def test_detects_representative_secrets_without_printing_values(self):
+        self.register()
+        values = (
+            "AK" + "IA" + "X" * 16,
+            "gh" + "p_" + "X" * 36,
+            "-----BEGIN " + "PRIVATE KEY-----",
+            "sk" + "-proj-" + "X" * 24,
+            "pass" + "word = " + "sintetico-1234",
+        )
+        for value in values:
+            with self.subTest(value_type=len(value)):
+                self.document(body=value)
+                result = self.cli("validate", ok=False)
+                self.assertIn("secreto", result.stderr)
+                self.assertNotIn(value, result.stderr)
+                result = self.add(proposal=value, ok=False)
+                self.assertNotIn(value, result.stderr)
+        self.assertFalse((self.repo / ".pending").exists())
+
+    def test_staged_partial_and_unstaged_index_changes(self):
+        self.register()
+        path = self.document("knowledge/nota con espacios.md")
+        self.stage_valid_repo()
+        index_before = (self.repo / ".git/index").read_bytes()
+        good = path.read_text()
+        path.write_text(good.replace("status: active", "status: inválido"))
+        (self.repo / "INDEX.md").write_text("# Cambio sin preparar\n")
+        self.cli("validate", ok=False)
+        self.cli("validate", "--staged")
+        self.assertEqual((self.repo / ".git/index").read_bytes(), index_before)
+        self.git("add", path.name, cwd=path.parent)
+        path.write_text(good)
+        self.assertIn("Estado", self.cli("validate", "--staged", ok=False).stderr)
+
+    def test_staged_detects_renames_deletions_duplicates_and_intent_to_add(self):
+        self.register()
+        self.document("knowledge/nota inicial.md")
+        self.stage_valid_repo()
+        self.git("commit", "-qm", "Base sintética")
+        self.write("knowledge/pendiente.md", "Sin metadatos")
+        self.git("add", "-N", "knowledge/pendiente.md")
+        self.cli("validate", "--staged")
+        (self.repo / "knowledge/pendiente.md").unlink()
+        self.git("mv", "knowledge/nota inicial.md", "knowledge/nota final.md")
+        self.assertIn("INDEX.md", self.cli("validate", "--staged", ok=False).stderr)
+        self.stage_valid_repo()
+        self.cli("validate", "--staged")
+        self.document("knowledge/duplicado.md")
+        self.git("add", "knowledge/duplicado.md")
+        self.assertIn("duplicado", self.cli("validate", "--staged", ok=False).stderr)
+        self.git("rm", "-f", "knowledge/duplicado.md")
+        self.git("rm", "-f", "knowledge/nota final.md")
+        self.cli("validate", "--staged", ok=False)
+        self.stage_valid_repo()
+        self.cli("validate", "--staged")
+
+    def test_staged_rejects_local_files_and_symlinks(self):
+        self.write(".pending/nota.yaml", "dato: sintético")
+        self.git("add", "-f", ".pending/nota.yaml")
+        self.assertIn("exclusivamente local", self.cli("validate", "--staged", ok=False).stderr)
+        self.git("rm", "--cached", ".pending/nota.yaml")
+        (self.repo / "enlace.md").symlink_to(self.temp / "fuera")
+        self.stage_valid_repo()
+        self.assertIn("enlace simbólico", self.cli("validate", "--staged", ok=False).stderr)
+
+    def test_setup_preserves_custom_hook_configuration(self):
+        self.git("config", "--local", "core.hooksPath", "hooks-personalizados")
+        result = self.execute("./scripts/setup.sh", ok=False)
+        self.assertIn("personalizado", result.stderr)
+        self.assertEqual(self.git("config", "--local", "--get", "core.hooksPath").stdout.strip(), "hooks-personalizados")
+        self.assertFalse((self.repo / ".venv").exists())
+
+    def test_hook_allows_valid_commits_and_blocks_invalid_staging(self):
+        self.register()
+        path = self.document()
+        self.git("config", "--local", "core.hooksPath", ".githooks")
+        self.stage_valid_repo()
+        good = path.read_text()
+        path.write_text(good.replace("status: active", "status: inválido"))
+        first = self.git("commit", "-qm", "Versión válida preparada")
+        self.assertIn("Validación correcta", first.stdout + first.stderr)
+        previous = self.git("rev-parse", "HEAD").stdout
+        self.git("add", "knowledge/notas.md")
+        path.write_text(good)
+        result = self.git("commit", "-qm", "Versión inválida preparada", ok=False)
+        self.assertIn("Estado de ciclo", result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout, previous)
+
+
+if __name__ == "__main__":
+    unittest.main()

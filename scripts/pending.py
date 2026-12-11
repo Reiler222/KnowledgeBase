@@ -1,0 +1,272 @@
+"""Candidatos locales y propuestas de consolidación por lotes."""
+
+import datetime as dt
+import difflib
+import hashlib
+import json
+import re
+import sys
+from dataclasses import dataclass
+
+from records import (
+    EVIDENCE_TYPES, KBError, PROJECT_TYPES, RECORD_ID, VERIFICATIONS, check_secrets,
+    document_type, dump_yaml, parse_document, read_text, read_yaml, render_document,
+    require_project, safe_path, valid_date, valid_label, valid_string, write_text,
+)
+from validate import collect_documents, render_index, require_shared_path, take_snapshot, validate_snapshot
+
+
+def fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None
+
+
+def candidate_path(candidate_id):
+    if not isinstance(candidate_id, str) or not RECORD_ID.fullmatch(candidate_id):
+        raise KBError("Identificador de candidato inválido.")
+    return f".pending/{candidate_id}.yaml"
+
+
+def parse_candidate(path, raw, config):
+    check_secrets(raw)
+    item = read_yaml(raw)
+    if not isinstance(item, dict) or candidate_path(item.get("id")) != path:
+        raise KBError("El identificador del candidato debe coincidir con su nombre de archivo.")
+    project = item.get("project")
+    if not isinstance(project, str) or project not in config["projects"]:
+        raise KBError("El candidato no pertenece a un proyecto registrado.")
+    _, owner = document_type(item.get("target"))
+    if owner and project != owner:
+        raise KBError("El candidato apunta a la carpeta de otro proyecto.")
+    source = item.get("source")
+    if (
+        not isinstance(source, dict) or not valid_label(source.get("type"))
+        or not valid_label(source.get("reference")) or not valid_string(item.get("proposal"))
+        or not valid_label(item.get("reason")) or not valid_date(item.get("date"))
+        or item.get("verification") not in VERIFICATIONS
+        or ("title" in item and not valid_label(item["title"]))
+    ):
+        raise KBError("Metadatos incompletos o inválidos en un candidato.")
+    if item["verification"] == "confirmed" and source["type"] not in EVIDENCE_TYPES:
+        raise KBError("El candidato confirmado requiere una fuente de apoyo verificable.")
+    base = item.get("base")
+    if "base" not in item or (base is not None and (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{64}", base))):
+        raise KBError("Falta la huella de la versión de origen del candidato.")
+    return item
+
+
+def candidates(root, config):
+    directory = safe_path(root, ".pending")
+    if not directory.exists():
+        return {}
+    if not directory.is_dir():
+        raise KBError(".pending debe ser un directorio.")
+    found = {}
+    for entry in sorted(directory.glob("*.yaml")):
+        path = f".pending/{entry.name}"
+        try:
+            raw = read_text(root, path)
+            if raw is None:
+                continue
+            item = parse_candidate(path, raw, config)
+        except KBError as error:
+            raise KBError(f"{path}: {error}") from None
+        found[item["id"]] = (item, raw)
+    return found
+
+
+def target_document(path, content, config, project):
+    if content is None:
+        return None
+    check_secrets(content)
+    doc = parse_document(path, content, config)
+    owners = doc.metadata["projects"]
+    if project not in owners or not all(config["projects"][owner]["enabled"] for owner in owners):
+        raise KBError("El documento objetivo incluye proyectos ajenos o deshabilitados.")
+    return doc
+
+
+def add_candidate(root, config, args):
+    require_project(config, args.project)
+    path = candidate_path(args.id)
+    kind, owner = document_type(args.target)
+    if owner and args.project != owner:
+        raise KBError("El candidato apunta a la carpeta de otro proyecto.")
+    require_shared_path(root, args.target)
+    base = read_text(root, args.target)
+    target_document(args.target, base, config, args.project)
+    if base is None and (kind in PROJECT_TYPES.values() or not args.title):
+        raise KBError("Para un documento nuevo usa --title, o crea la ficha del proyecto con project new.")
+    proposal = (args.text if args.text is not None else sys.stdin.read()).replace("\r\n", "\n").strip()
+    item = {
+        "id": args.id, "project": args.project, "target": args.target, "proposal": proposal,
+        "source": {"type": args.source_type, "reference": args.source}, "reason": args.reason,
+        "date": dt.date.today().isoformat(), "verification": args.verification, "base": fingerprint(base),
+    }
+    if args.title is not None:
+        item["title"] = args.title
+    raw = dump_yaml(item)
+    parse_candidate(path, raw, config)
+    existing = candidates(root, config)
+    current = existing.get(args.id)
+    if current and current[0]["project"] != args.project:
+        raise KBError("El identificador ya pertenece a otro proyecto.")
+    for previous, _ in existing.values():
+        if all(previous[key] == item[key] for key in ("project", "target", "proposal")):
+            if previous["id"] != args.id or not args.replace:
+                print(f"Ya existe un candidato con esa propuesta ({previous['id']}).")
+                return
+    if current and not args.replace:
+        raise KBError("El identificador ya existe. Usa --replace para actualizar el candidato.")
+    write_text(root, path, raw, current[1] if current else None)
+    print(f"Candidato guardado en {path}.")
+
+
+def select_candidates(root, config, ids):
+    existing = candidates(root, config)
+    enabled = {key: pair for key, pair in existing.items() if config["projects"][pair[0]["project"]]["enabled"]}
+    if ids:
+        if not set(ids) <= enabled.keys():
+            raise KBError("Algún candidato seleccionado no existe o su proyecto está deshabilitado.")
+        return [enabled[key] for key in sorted(set(ids))]
+    return list(enabled.values())
+
+
+def pending_summary(item):
+    return f"{item['id']} · {item['project']} · {item['target']} · {item['verification']} · {item['date']}"
+
+
+def review_candidates(root, config, args):
+    selected = select_candidates(root, config, args.id)
+    if not selected:
+        print("No hay candidatos de proyectos habilitados.")
+    for item, _ in selected:
+        print(pending_summary(item))
+        if args.action == "review":
+            source = item["source"]
+            print(f"  Fuente: {source['type']} · {source['reference']}\n  Motivo: {item['reason']}\n")
+            print(item["proposal"], end="\n\n")
+
+
+@dataclass
+class Change:
+    path: str
+    before: str | None
+    after: str
+
+
+def prepare_change(item, before, config):
+    path = item["target"]
+    doc = target_document(path, before, config, item["project"])
+    proposal = item["proposal"].strip()
+    if doc and f"\n\n{proposal}\n\n" in f"\n\n{doc.body}\n\n":
+        return None
+    if fingerprint(before) != item["base"]:
+        raise KBError("El documento objetivo ha cambiado desde que se preparó el candidato.")
+    if doc:
+        data = dict(doc.metadata)
+        if data["status"] in ("archived", "deprecated") or data.get("decision_status", "proposed") != "proposed":
+            raise KBError("El documento es histórico o el ADR ya se ha resuelto. Prepara un documento nuevo.")
+        if data["verification"] == "confirmed" and item["verification"] != "confirmed":
+            raise KBError("Una aportación sin confirmar requiere revisión antes de editar un documento confirmado.")
+        if data["verification"] != item["verification"] and "disputed" in (
+            data["verification"], item["verification"],
+        ):
+            raise KBError("La aportación y el documento discrepan en su estado de verificación.")
+        data["sources"] = list(data.get("sources", []))
+        data["updated"] = max(str(data["updated"]), str(item["date"]))
+        body = f"{doc.body}\n\n{proposal}" if doc.body else proposal
+    else:
+        kind, _ = document_type(path)
+        if kind in PROJECT_TYPES.values() or "title" not in item:
+            raise KBError("Falta la ficha de proyecto o el título del documento nuevo.")
+        slug = re.sub(r"[^a-z0-9]+", "-", path[:-3].lower()).strip("-")
+        identifier = f"project.{item['project']}.adr.{slug}" if kind == "adr" else f"knowledge.{slug.removeprefix('knowledge-')}"
+        data = {
+            "id": identifier, "title": item["title"], "type": kind, "projects": [item["project"]],
+            "status": "active" if kind != "adr" and item["verification"] == "confirmed" else "draft",
+            "verification": item["verification"], "updated": item["date"], "sources": [],
+        }
+        if kind == "adr":
+            data["decision_status"] = "proposed"
+        body = f"# {item['title']}\n\n{proposal}"
+    if item["source"] not in data["sources"]:
+        data["sources"].append(item["source"])
+    return Change(path, before, render_document(data, body))
+
+
+def consolidation_plan(root, config, selected):
+    files, errors = take_snapshot(root)
+    changes, messages, by_path = [], [], {}
+    for item, _ in selected:
+        path = item["target"]
+        try:
+            require_shared_path(root, path)
+            before = read_text(root, path)
+            if before is not None and files.get(path) != before:
+                raise KBError("El destino no forma parte de la instantánea local.")
+            if change := prepare_change(item, before, config):
+                if path in by_path:
+                    raise KBError(f"Hay dos propuestas para el mismo destino ({by_path[path]} y {item['id']}).")
+                by_path[path] = item["id"]
+                changes.append(change)
+            else:
+                messages.append(f"{item['id']}: la propuesta ya está en el documento objetivo.")
+        except KBError as error:
+            errors.append(f"{item['id']} ({path}): {error}")
+    if not errors and (changes or messages):
+        updated = {**files, **{change.path: change.after for change in changes}}
+        documents, document_errors = collect_documents(updated, config)
+        errors.extend(document_errors)
+        index = render_index(config, documents)
+        if index != files.get("INDEX.md"):
+            try:
+                check_secrets(files.get("INDEX.md") or "")
+                require_shared_path(root, "INDEX.md")
+            except KBError as error:
+                errors.append(f"INDEX.md: {error}")
+            else:
+                changes.append(Change("INDEX.md", files.get("INDEX.md"), index))
+                updated["INDEX.md"] = index
+        if not errors:
+            errors.extend(validate_snapshot(updated))
+    return changes, errors, messages
+
+
+def consolidate(root, config, config_raw, args):
+    selected = select_candidates(root, config, args.id)
+    changes, errors, messages = consolidation_plan(root, config, selected)
+    for message in messages:
+        print(message)
+    if errors:
+        for error in errors:
+            print(f"Conflicto: {error}", file=sys.stderr)
+        raise KBError("El lote necesita revisión. No se aplicaron cambios.")
+    if not changes:
+        print("No hay cambios que consolidar.")
+        return
+    for change in changes:
+        print("".join(difflib.unified_diff(
+            (change.before or "").splitlines(keepends=True),
+            change.after.splitlines(keepends=True),
+            fromfile=change.path if change.before is not None else "(nuevo)", tofile=change.path,
+        )), end="")
+    payload = json.dumps([
+        fingerprint(config_raw), [fingerprint(raw) for _, raw in selected],
+        [(change.path, fingerprint(change.before), fingerprint(change.after)) for change in changes],
+    ])
+    approval = fingerprint(payload)
+    print(f"Huella del lote: {approval}")
+    if args.dry_run:
+        return
+    if args.approve is None and sys.stdin.isatty():
+        args.approve = input("Para autorizar el lote mostrado, introduce su huella: ").strip()
+    if args.approve != approval:
+        raise KBError("El lote requiere autorización mediante la huella de la propuesta revisada (--approve).")
+    if read_text(root, "config.yaml") != config_raw or select_candidates(root, config, args.id) != selected:
+        raise KBError("La configuración o los candidatos han cambiado. Revisa el lote de nuevo.")
+    for change in changes:
+        if read_text(root, change.path) != change.before:
+            raise KBError("Los documentos han cambiado. Revisa el lote de nuevo.")
+    for change in changes:
+        write_text(root, change.path, change.after, change.before)
+    print(f"Lote consolidado en {len(changes)} archivos. Los candidatos se conservan hasta publicación o descarte autorizado.")
