@@ -435,10 +435,11 @@ def is_document(path):
     return path.startswith(("projects/", "knowledge/")) and path.lower().endswith(".md")
 
 
-def context_eligible(document, include_unverified=False):
+def context_eligible(document, include_unverified=False, include_inactive=False):
     data = document.metadata
-    if data["status"] == "archived" or data.get("decision_status") in ("rejected", "superseded"):
+    if not include_inactive and data.get("decision_status", "accepted") != "accepted":
         return False
-    if data["verification"] == "confirmed":
-        return data["status"] != "draft" or include_unverified
-    return include_unverified and data["verification"] == "unverified"
+    if not include_inactive and data["status"] != "active":
+        if not (include_unverified and data["status"] == "draft"):
+            return False
+    return data["verification"] == "confirmed" or (include_unverified and data["verification"] == "unverified")

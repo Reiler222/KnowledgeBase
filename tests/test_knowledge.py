@@ -75,13 +75,16 @@ class KnowledgeBaseTests(unittest.TestCase):
         body = metadata.pop("body", "Las capas estáticas se agrupan.")
         return self.write(path, render_document({**data, **metadata}, body))
 
-    def add(self, candidate="camara", target="knowledge/camara.md", proposal="Renderizar desde una cámara fija.", **kwargs):
+    def add(self, candidate="camara", target="knowledge/camara.md", proposal="Renderizar desde una cámara fija.",
+            section=None, **kwargs):
         args = (
             "--id", candidate, "--project", "demo", "--target", target, "--title", "Cámara fija",
             "--text", proposal, "--source-type", "test", "--source", "Prueba de cámara",
             "--reason", "Decisión reutilizable", "--verification", "confirmed",
         )
         extra = ("--replace",) if kwargs.pop("replace", False) else ()
+        if section is not None:
+            extra += ("--section", section)
         return self.cli("pending", "add", *args, *extra, **kwargs)
 
     def approval(self, *extra):
@@ -236,6 +239,46 @@ class KnowledgeBaseTests(unittest.TestCase):
             "show", "knowledge.borrador", "--include-unverified",
         ).stdout)
 
+    def test_only_current_verified_documents_and_accepted_adrs_are_ordinary_context(self):
+        self.register()
+        self.document("knowledge/obsoleto.md", "knowledge.obsoleto", status="deprecated")
+        for decision in ("proposed", "accepted"):
+            self.document(
+                f"projects/demo/decisions/{decision}.md", f"project.demo.adr.{decision}",
+                type="adr", decision_status=decision,
+            )
+        self.cli("index")
+        index = (self.repo / "INDEX.md").read_text()
+        for output in (index, self.cli("context", "--project", "demo").stdout,
+                       self.cli("search", "cámara", "--project", "demo", "--include-unverified").stdout):
+            self.assertIn("project.demo.adr.accepted", output)
+            self.assertNotIn("project.demo.adr.proposed", output)
+            self.assertNotIn("knowledge.obsoleto", output)
+        for identifier in ("project.demo.adr.proposed", "knowledge.obsoleto"):
+            self.cli("show", identifier, ok=False)
+            self.assertIn(identifier, self.cli("show", identifier, "--include-inactive").stdout)
+        self.cli("project", "disable", "demo")
+        self.cli("show", "knowledge.obsoleto", "--include-inactive", ok=False)
+
+    def test_retrieval_shows_evidence_within_character_budget(self):
+        self.register()
+        self.document()
+        context = self.cli("context", "--project", "demo").stdout
+        self.assertIn("Fuentes: test · Prueba de integración de cámara", context)
+        self.document(sources=[
+            {"type": "test", "reference": "Prueba de integración de cámara"},
+            {"type": "repository", "reference": "Módulo de cámara y revisión registrada"},
+        ], body="Cámara " * 200)
+        for args in (("search", "cámara", "--project", "demo"), ("show", "knowledge.notas")):
+            output = self.cli(*args).stdout
+            self.assertIn("test · Prueba de integración de cámara", output)
+            self.assertIn("repository · Módulo de cámara y revisión registrada", output)
+            small = self.cli(*args, "--max-chars", "185").stdout
+            self.assertLessEqual(len(small), 185)
+            self.assertIn("Fuentes:", small)
+            self.assertIn("…", small)
+            self.assertLessEqual(len(self.cli(*args, "--max-chars", "5").stdout), 5)
+
     def test_retrieval_limits_include_metadata_and_notice(self):
         self.register()
         for index in range(5):
@@ -336,6 +379,72 @@ class KnowledgeBaseTests(unittest.TestCase):
         result = self.cli("pending", "consolidate", "--id", "camara", "--approve", older_hash, ok=False)
         self.assertIn("ha cambiado", result.stderr)
         self.assertNotIn("Renderizar desde", existing.read_text())
+
+    def test_section_replacement_requires_review_and_preserves_surrounding_content(self):
+        self.register()
+        path = self.document(body=(
+            "# Cámara\n\n~~~md\n## Configuración\n~~~\n\n"
+            "## Configuración\n\nModo anterior.\n\n### Ajustes\n\nAjustes antiguos.\n\n"
+            "## Validación\n\nPrueba conservada."
+        ))
+        before = path.read_text()
+        self.add(target="knowledge/notas.md", section="## Ausente", ok=False)
+        self.add(target="knowledge/notas.md", section="## Configuración", proposal="## Otra sección", ok=False)
+        self.add(target="knowledge/notas.md", section="## Configuración", proposal="Modo corregido.")
+        approval, diff = self.approval("--id", "camara")
+        self.assertIn("-Modo anterior.", diff)
+        self.assertIn("+Modo corregido.", diff)
+        self.assertEqual(path.read_text(), before)
+        path.write_text(before + "\nInformación posterior.\n")
+        result = self.cli("pending", "consolidate", "--id", "camara", "--approve", approval, ok=False)
+        self.assertIn("ha cambiado", result.stderr)
+        path.write_text(before)
+        self.cli("pending", "consolidate", "--id", "camara", "--approve", approval)
+        result = path.read_text()
+        self.assertIn("~~~md\n## Configuración\n~~~", result)
+        self.assertIn("## Configuración\n\nModo corregido.\n\n## Validación\n\nPrueba conservada.", result)
+        self.assertNotIn("Ajustes antiguos.", result)
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+        self.stage_valid_repo()
+        self.git("commit", "-qm", "Corrección editorial verificada")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.cli("pending", "published", "--id", "camara", "--confirm")
+
+    def test_section_replacement_preserves_accepted_adr(self):
+        self.register()
+        path = self.document("projects/demo/decisions/camara.md", "project.demo.adr.camara",
+                             type="adr", decision_status="accepted", body="## Decisión\n\nCámara fija.")
+        before = path.read_text()
+        self.add(target="projects/demo/decisions/camara.md", section="## Decisión", proposal="Cámara móvil.")
+        result = self.cli("pending", "consolidate", "--dry-run", ok=False)
+        self.assertIn("ADR ya se ha resuelto", result.stderr)
+        self.assertEqual(path.read_text(), before)
+
+    def test_pending_cleanup_verifies_publication_or_requires_explicit_discard(self):
+        self.register()
+        self.add()
+        self.add(candidate="otra", target="knowledge/perspectiva.md", proposal="Limitar la perspectiva.")
+        candidates = self.repo / ".pending"
+        approval, _ = self.approval("--id", "camara")
+        self.cli("pending", "consolidate", "--id", "camara", "--approve", approval)
+        self.stage_valid_repo()
+        self.git("commit", "-qm", "Publicación sintética")
+        self.cli("pending", "published", "--id", "camara", "--ref", "HEAD", "--confirm", ok=False)
+        self.assertTrue((candidates / "camara.yaml").exists())
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertIn("camara", self.cli("pending", "published", "--id", "camara").stdout)
+        self.assertTrue((candidates / "camara.yaml").exists())
+        result = self.cli("pending", "published", "--id", "camara", "--id", "otra", "--confirm", ok=False)
+        self.assertIn("no acredita la publicación de otra", result.stderr)
+        self.assertTrue((candidates / "camara.yaml").exists())
+        self.cli("pending", "published", "--id", "camara", "--confirm")
+        self.assertFalse((candidates / "camara.yaml").exists())
+        self.assertTrue((candidates / "otra.yaml").exists())
+        self.cli("pending", "discard", "--confirm", ok=False)
+        self.assertIn("otra", self.cli("pending", "discard", "--id", "otra").stdout)
+        self.assertTrue((candidates / "otra.yaml").exists())
+        self.cli("pending", "discard", "--id", "otra", "--confirm")
+        self.assertFalse((candidates / "otra.yaml").exists())
 
     def test_detects_representative_secrets_without_printing_values(self):
         self.register()

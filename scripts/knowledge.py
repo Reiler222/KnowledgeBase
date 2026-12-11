@@ -136,7 +136,7 @@ def relevance(document, terms):
     return sum(scores) if all(scores) else 0
 
 
-def document_header(doc):
+def document_header(doc, limit=None):
     data = doc.metadata
     header = f"[{doc.id}] {data['title']}\n{doc.path} · {data['status']} · {data['verification']}"
     if "updated" in data:
@@ -145,7 +145,16 @@ def document_header(doc):
         header += f" · {data['decision_status']}"
     if data.get("tags"):
         header += "\nEtiquetas: " + ", ".join(data["tags"])
-    return header + ("\n\n" if doc.body else "")
+    if data.get("sources"):
+        evidence = "Fuentes: " + " | ".join(
+            f"{source['type']} · {source['reference']}" for source in data["sources"]
+        )
+        room = len(evidence) if limit is None else limit - len(header) - 1
+        if len(evidence) <= room:
+            header += "\n" + evidence
+        elif room > len("Fuentes: ") + 1:
+            header += "\n" + evidence[:room - 1].rstrip() + "…"
+    return header
 
 
 def excerpt(body, terms, available):
@@ -172,7 +181,10 @@ def excerpt(body, terms, available):
 def bounded_results(documents, max_documents, max_chars, terms):
     if not documents:
         return "Sin resultados disponibles.\n"[:max_chars]
-    full = [document_header(doc) + doc.body for doc in documents[:max_documents]]
+    full = [
+        document_header(doc) + ("\n\n" + doc.body if doc.body else "")
+        for doc in documents[:max_documents]
+    ]
     joined = "\n\n".join(full) + "\n"
     if len(documents) <= max_documents and len(joined) <= max_chars:
         return joined
@@ -186,10 +198,11 @@ def bounded_results(documents, max_documents, max_chars, terms):
             included.append(block)
             budget -= len(block) + 2
         elif not included:
-            header = document_header(doc)
-            room = budget - len(header) - 2
-            if room > 0 and doc.body:
-                included.append(header + excerpt(doc.body, terms, room))
+            header = document_header(doc, limit=budget - 2)
+            if len(header) + 2 <= budget:
+                room = budget - len(header) - 4
+                snippet = excerpt(doc.body, terms, room) if room > 0 and doc.body else ""
+                included.append(header + ("\n\n" + snippet if snippet else ""))
                 break
         else:
             break
@@ -203,7 +216,10 @@ def retrieve(root, config, args):
         key: settings[key] if getattr(args, key, None) is None else getattr(args, key)
         for key in overrides
     }
-    if not settings["allow_explicit_override"] and any(options[key] > settings[key] for key in overrides):
+    include_inactive = getattr(args, "include_inactive", False)
+    if not settings["allow_explicit_override"] and (
+        include_inactive or any(options[key] > settings[key] for key in overrides)
+    ):
         raise KBError("La configuración no permite ampliaciones explícitas de recuperación.")
     project = args.project
     if project is None:
@@ -218,7 +234,7 @@ def retrieve(root, config, args):
     include_unverified = options["include_unverified"]
     documents, _ = repository_documents(root, config)
     selected = [
-        doc for doc in documents if context_eligible(doc, include_unverified)
+        doc for doc in documents if context_eligible(doc, include_unverified, include_inactive)
         and all(projects[owner]["enabled"] for owner in doc.metadata["projects"])
         and (project is None or project in doc.metadata["projects"])
     ]
@@ -229,7 +245,7 @@ def retrieve(root, config, args):
             data = {
                 "id": f"pending.{item['id']}", "title": item.get("title", f"Propuesta para {item['target']}"),
                 "type": "pending", "projects": [item["project"]], "status": "pendiente",
-                "verification": "sin consolidar", "updated": item["date"],
+                "verification": "sin consolidar", "updated": item["date"], "sources": [item["source"]],
             }
             selected.append(Document(pending.candidate_path(item["id"]), data, item["proposal"]))
     if args.command == "show":
@@ -246,7 +262,7 @@ def retrieve(root, config, args):
     if terms:
         selected = [doc for doc in selected if scores[doc.id]]
     kinds = ("context", "architecture", "status", "conventions", "roadmap", "adr", "knowledge", "todo", "pending")
-    lifecycle = {"active": 0, "deprecated": 1, "draft": 2, "pendiente": 3}
+    lifecycle = {"active": 0, "draft": 1, "deprecated": 2, "archived": 3, "pendiente": 4}
     selected.sort(key=lambda doc: (
         doc.metadata["verification"] != "confirmed", lifecycle[doc.metadata["status"]],
         -scores.get(doc.id, 0), kinds.index(doc.metadata["type"]), doc.id,
@@ -301,6 +317,7 @@ def build_parser():
     context = commands.add_parser("context", help="recupera documentos prioritarios de un proyecto")
     show = commands.add_parser("show", help="recupera un documento por su identificador")
     show.add_argument("document", metavar="DOCUMENT_ID")
+    show.add_argument("--include-inactive", action="store_true", help="incluye documentos históricos y ADR sin aceptar")
     for command in (search, context, show):
         command.add_argument("--project", required=command is not show, metavar="PROJECT_ID")
         command.add_argument("--max-documents", type=positive_int, metavar="N", help="límite autorizado de documentos")
@@ -320,6 +337,7 @@ def build_parser():
     add.add_argument("--project", required=True, metavar="PROJECT_ID")
     add.add_argument("--target", required=True, metavar="PATH", help="ruta relativa del documento objetivo")
     add.add_argument("--title", metavar="TITLE", help="título de un documento nuevo")
+    add.add_argument("--section", metavar="HEADING", help="sustituye el contenido de un encabezado como «## Objetivos»")
     content = add.add_mutually_exclusive_group(required=True)
     content.add_argument("--text", metavar="MARKDOWN", help="contenido técnico propuesto")
     content.add_argument("--stdin", action="store_true", help="lee la propuesta Markdown desde la entrada estándar")
@@ -338,6 +356,15 @@ def build_parser():
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true", help="muestra los cambios sin escribir")
             mode.add_argument("--approve", metavar="HASH", help="autoriza la huella de un lote revisado")
+    for action, description in {
+        "published": "retira candidatos verificados en una referencia publicada",
+        "discard": "descarta candidatos seleccionados",
+    }.items():
+        sub = pending_commands.add_parser(action, help=description)
+        sub.add_argument("--id", action="append", required=True, metavar="ID", help="selecciona un candidato, opción repetible")
+        sub.add_argument("--confirm", action="store_true", help="confirma la retirada de los IDs seleccionados")
+        if action == "published":
+            sub.add_argument("--ref", default="origin/main", metavar="REF", help="referencia local de seguimiento remoto")
     return parser
 
 
@@ -360,6 +387,8 @@ def main(root=ROOT, argv=None):
             pending.add_candidate(root, config, args)
         elif args.action == "consolidate":
             pending.consolidate(root, config, raw, args)
+        elif args.action in ("published", "discard"):
+            pending.remove_candidates(root, config, args)
         else:
             pending.review_candidates(root, config, args)
         return 0

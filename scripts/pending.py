@@ -10,10 +10,13 @@ from dataclasses import dataclass
 
 from records import (
     EVIDENCE_TYPES, KBError, PROJECT_TYPES, RECORD_ID, VERIFICATIONS, check_secrets,
-    document_type, dump_yaml, parse_document, read_text, read_yaml, render_document,
+    document_type, dump_yaml, git, parse_document, read_text, read_yaml, render_document,
     require_project, safe_path, valid_date, valid_label, valid_string, write_text,
 )
-from validate import collect_documents, render_index, require_shared_path, take_snapshot, validate_snapshot
+from validate import FENCE, collect_documents, render_index, require_shared_path, take_snapshot, validate_snapshot
+
+
+ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*)$")
 
 
 def fingerprint(text):
@@ -24,6 +27,33 @@ def candidate_path(candidate_id):
     if not isinstance(candidate_id, str) or not RECORD_ID.fullmatch(candidate_id):
         raise KBError("Identificador de candidato inválido.")
     return f".pending/{candidate_id}.yaml"
+
+
+def markdown_headings(lines):
+    fence = None
+    in_comment = False
+    for index, line in enumerate(lines):
+        match = FENCE.match(line)
+        if fence:
+            if match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
+                fence = None
+        elif in_comment or line.lstrip().startswith("<!--"):
+            in_comment = "-->" not in line
+        elif match:
+            fence = match[1]
+        elif heading := ATX_HEADING.fullmatch(line):
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2]).rstrip()
+            yield index, len(heading[1]), f"{heading[1]} {title}"
+
+
+def section_span(lines, section):
+    headings = list(markdown_headings(lines))
+    matches = [(index, level) for index, level, title in headings if title == section]
+    if len(matches) != 1:
+        raise KBError("El encabezado de la sección debe aparecer exactamente una vez en el documento objetivo.")
+    start, level = matches[0]
+    end = next((index for index, depth, _ in headings if index > start and depth <= level), len(lines))
+    return start + 1, end
 
 
 def parse_candidate(path, raw, config):
@@ -51,6 +81,14 @@ def parse_candidate(path, raw, config):
     base = item.get("base")
     if "base" not in item or (base is not None and (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{64}", base))):
         raise KBError("Falta la huella de la versión de origen del candidato.")
+    if "section" in item:
+        section = item["section"]
+        heading = ATX_HEADING.fullmatch(section) if valid_label(section) else None
+        if not heading or base is None:
+            raise KBError("La edición por secciones requiere un documento existente y un encabezado como «## Objetivos».")
+        level = len(heading[1])
+        if any(depth <= level for _, depth, _ in markdown_headings(item["proposal"].splitlines())):
+            raise KBError("El reemplazo solo admite subencabezados de menor jerarquía que la sección elegida.")
     return item
 
 
@@ -93,7 +131,7 @@ def add_candidate(root, config, args):
         raise KBError("El candidato apunta a la carpeta de otro proyecto.")
     require_shared_path(root, args.target)
     base = read_text(root, args.target)
-    target_document(args.target, base, config, args.project)
+    doc = target_document(args.target, base, config, args.project)
     if base is None and (kind in PROJECT_TYPES.values() or not args.title):
         raise KBError("Para un documento nuevo usa --title, o crea la ficha del proyecto con project new.")
     proposal = (args.text if args.text is not None else sys.stdin.read()).replace("\r\n", "\n").strip()
@@ -104,14 +142,18 @@ def add_candidate(root, config, args):
     }
     if args.title is not None:
         item["title"] = args.title
+    if args.section is not None:
+        item["section"] = args.section
     raw = dump_yaml(item)
     parse_candidate(path, raw, config)
+    if args.section is not None:
+        section_span(doc.body.splitlines(), args.section)
     existing = candidates(root, config)
     current = existing.get(args.id)
     if current and current[0]["project"] != args.project:
         raise KBError("El identificador ya pertenece a otro proyecto.")
     for previous, _ in existing.values():
-        if all(previous[key] == item[key] for key in ("project", "target", "proposal")):
+        if all(previous.get(key) == item.get(key) for key in ("project", "target", "proposal", "section")):
             if previous["id"] != args.id or not args.replace:
                 print(f"Ya existe un candidato con esa propuesta ({previous['id']}).")
                 return
@@ -143,6 +185,8 @@ def review_candidates(root, config, args):
         print(pending_summary(item))
         if args.action == "review":
             source = item["source"]
+            if "section" in item:
+                print(f"  Sección que se va a sustituir · {item['section']}")
             print(f"  Fuente: {source['type']} · {source['reference']}\n  Motivo: {item['reason']}\n")
             print(item["proposal"], end="\n\n")
 
@@ -154,11 +198,20 @@ class Change:
     after: str
 
 
+def proposal_present(item, doc):
+    proposal = item["proposal"].strip()
+    if "section" in item:
+        lines = doc.body.splitlines()
+        start, end = section_span(lines, item["section"])
+        return "\n".join(lines[start:end]).strip() == proposal
+    return f"\n\n{proposal}\n\n" in f"\n\n{doc.body}\n\n"
+
+
 def prepare_change(item, before, config):
     path = item["target"]
     doc = target_document(path, before, config, item["project"])
     proposal = item["proposal"].strip()
-    if doc and f"\n\n{proposal}\n\n" in f"\n\n{doc.body}\n\n":
+    if doc and proposal_present(item, doc):
         return None
     if fingerprint(before) != item["base"]:
         raise KBError("El documento objetivo ha cambiado desde que se preparó el candidato.")
@@ -174,7 +227,12 @@ def prepare_change(item, before, config):
             raise KBError("La aportación y el documento discrepan en su estado de verificación.")
         data["sources"] = list(data.get("sources", []))
         data["updated"] = max(str(data["updated"]), str(item["date"]))
-        body = f"{doc.body}\n\n{proposal}" if doc.body else proposal
+        if "section" in item:
+            lines = doc.body.splitlines()
+            start, end = section_span(lines, item["section"])
+            body = "\n\n".join(part for part in ("\n".join(lines[:start]), proposal, "\n".join(lines[end:])) if part)
+        else:
+            body = f"{doc.body}\n\n{proposal}" if doc.body else proposal
     else:
         kind, _ = document_type(path)
         if kind in PROJECT_TYPES.values() or "title" not in item:
@@ -270,3 +328,40 @@ def consolidate(root, config, config_raw, args):
     for change in changes:
         write_text(root, change.path, change.after, change.before)
     print(f"Lote consolidado en {len(changes)} archivos. Los candidatos se conservan hasta publicación o descarte autorizado.")
+
+
+def published_commit(root, ref):
+    tracking = f"refs/remotes/{ref.removeprefix('refs/remotes/')}"
+    if git(root, "check-ref-format", tracking, check=False).returncode:
+        raise KBError("Usa una referencia local de seguimiento remoto, como origin/main.")
+    result = git(root, "rev-parse", "--verify", "--end-of-options", f"{tracking}^{{commit}}", check=False)
+    if result.returncode:
+        raise KBError("La referencia de seguimiento remoto no está disponible en este clon.")
+    return result.stdout.decode("ascii").strip()
+
+
+def remove_candidates(root, config, args):
+    selected = {}
+    for candidate_id in sorted(set(args.id)):
+        path = candidate_path(candidate_id)
+        raw = read_text(root, path)
+        if raw is None:
+            raise KBError(f"El candidato {candidate_id} no existe.")
+        selected[path] = (parse_candidate(path, raw, config), raw)
+    print("Candidatos seleccionados · " + ", ".join(item["id"] for item, _ in selected.values()))
+    if args.action == "published":
+        commit = published_commit(root, args.ref)
+        for item, _ in selected.values():
+            path = item["target"]
+            blob = git(root, "cat-file", "blob", f"{commit}:{path}", check=False)
+            doc = None if blob.returncode else target_document(path, blob.stdout.decode("utf-8"), config, item["project"])
+            if not doc or not proposal_present(item, doc) or item["source"] not in doc.metadata.get("sources", []):
+                raise KBError(f"La referencia {args.ref} no acredita la publicación de {item['id']}.")
+    if not args.confirm:
+        print("Revisa la selección y usa --confirm para retirar esos candidatos.")
+        return
+    if any(read_text(root, path) != raw for path, (_, raw) in selected.items()):
+        raise KBError("Los candidatos han cambiado. Revisa la selección de nuevo.")
+    for path in selected:
+        safe_path(root, path).unlink()
+    print(f"Candidatos retirados · {len(selected)}.")
