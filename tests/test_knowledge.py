@@ -82,11 +82,11 @@ class KnowledgeBaseTests(unittest.TestCase):
         return self.write(path, render_document({**data, **metadata}, body))
 
     def add(self, candidate="camara", target="knowledge/demo/camara.md", proposal="Renderizar desde una cámara fija.",
-            section=None, **kwargs):
+            section=None, source="Prueba de cámara", verification="confirmed", **kwargs):
         args = (
             "--id", candidate, "--project", "demo", "--target", target, "--title", "Cámara fija",
-            "--text", proposal, "--source-type", "test", "--source", "Prueba de cámara",
-            "--reason", "Decisión reutilizable", "--verification", "confirmed",
+            "--text", proposal, "--source-type", "test", "--source", source,
+            "--reason", "Decisión reutilizable", "--verification", verification,
         )
         extra = ("--replace",) if kwargs.pop("replace", False) else ()
         if section is not None:
@@ -397,10 +397,12 @@ class KnowledgeBaseTests(unittest.TestCase):
         config_path = self.repo / "config.yaml"
         config = read_yaml(config_path.read_text())
         config["projects"]["demo"]["index_topics"] = ["arte", "arte/camara", "vacio"]
+        config["projects"]["vacio"]["index_topics"] = ["ideas"]
         config_path.write_text(dump_yaml(config))
         shared = "knowledge/demo/arte/camara/nota.md"
         self.document(shared, "knowledge.compartida", projects=["demo", "otro"])
         self.document("knowledge/demo/arte/render.md", "knowledge.render")
+        self.document("knowledge/vacio/ideas/borrador.md", "knowledge.no-vigente", project="vacio", status="draft")
         self.cli("index")
         project = (self.repo / "projects/demo/INDEX.md").read_text()
         topic = (self.repo / "knowledge/demo/arte/INDEX.md").read_text()
@@ -412,7 +414,11 @@ class KnowledgeBaseTests(unittest.TestCase):
         original = leaf.read_bytes()
         self.assertIn(b"knowledge.compartida", original)
         self.assertIn(shared, (self.repo / "projects/otro/INDEX.md").read_text())
-        self.assertFalse((self.repo / "projects/vacio/INDEX.md").exists())
+        self.assertIn("projects/vacio/INDEX.md", (self.repo / "INDEX.md").read_text())
+        empty_page = (self.repo / "projects/vacio/INDEX.md").read_text()
+        self.assertIn("Todavía no hay conocimiento vigente.", empty_page)
+        self.assertNotIn("knowledge.no-vigente", empty_page)
+        self.assertFalse((self.repo / "knowledge/vacio/ideas/INDEX.md").exists())
         self.assertFalse((self.repo / "knowledge/demo/vacio/INDEX.md").exists())
         self.cli("validate")
         self.git("add", "--all")
@@ -474,6 +480,112 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertFalse((self.repo / ".pending/camara.yaml").exists())
         self.assertIn("knowledge.compartida", shared.read_text())
         self.assertNotIn("  - demo", shared.read_text())
+        self.cli("validate")
+
+    def test_candidate_revisions_require_the_original_id_and_fresh_approval(self):
+        self.register()
+        target = "knowledge/demo/notas.md"
+        doc = self.document(status="draft", verification="unverified", sources=[])
+        candidate = self.repo / ".pending/camara.yaml"
+        verification = {"verification": "unverified"}
+        self.add(target=target, **verification)
+        original = candidate.read_bytes()
+        self.assertIn("idéntico", self.add(candidate="alias", target=target, **verification).stdout)
+        self.assertEqual(candidate.read_bytes(), original)
+        approval, _ = self.approval("--id", "camara")
+
+        source = "Segunda prueba de cámara"
+        result = self.add(candidate="alias", target=target, source=source, **verification, ok=False)
+        self.assertIn("--id camara --replace", result.stderr)
+        self.assertEqual(candidate.read_bytes(), original)
+        self.add(target=target, source=source, **verification, replace=True)
+        self.assertIn(source, self.cli("pending", "review", "--id", "camara").stdout)
+        self.cli("pending", "consolidate", "--id", "camara", "--approve", approval, ok=False)
+
+        self.add(target=target, source=source, ok=False)
+        self.add(target=target, source=source, replace=True)
+        self.assertEqual(read_yaml(candidate.read_text())["verification"], "confirmed")
+        approval, _ = self.approval("--id", "camara")
+
+        doc.write_text(doc.read_text() + "\nCambio en la versión base.\n")
+        self.add(target=target, source=source, ok=False)
+        self.add(target=target, source=source, replace=True)
+        updated_approval, diff = self.approval("--id", "camara")
+        self.assertNotEqual(updated_approval, approval)
+        self.assertIn(source, diff)
+        self.cli("pending", "consolidate", "--id", "camara", "--approve", updated_approval)
+        body = doc.read_text()
+        self.assertEqual(body.count("Renderizar desde una cámara fija."), 1)
+        self.assertIn("status: draft", body)
+        self.assertIn("verification: unverified", body)
+
+    def test_todo_review_limits_output_and_ignores_fenced_checkboxes(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        path.write_text(path.read_text() + (
+            "\n```markdown\n- [x] **FANTASMA** Ejemplo sin ejecutar.\n```\n\n"
+            "- [ ] **ABIERTA** Preparar una prueba.\n"
+            "\n      - [x] **CODIGO** Ejemplo de código indentado.\n"
+            "- [X] **KB-17** Probar la integración.\n"
+            "  " + "Descripción larga. " * 900 + "\n"
+            "- [x] **KB-18** Verificar los enlaces.\n"
+        ))
+        result = self.cli("todo", "review", "--project", "demo", "--limit", "1", "--max-chars", "150").stdout
+        self.assertLessEqual(len(result), 150)
+        self.assertIn("[KB-17]", result)
+        self.assertNotIn("FANTASMA", result)
+        self.assertNotIn("[KB-18]", result)
+        result = self.cli("todo", "review", "--project", "demo", "--id", "KB-18").stdout
+        self.assertIn("Verificar los enlaces", result)
+        self.cli("todo", "review", "--project", "demo", "--id", "FANTASMA", ok=False)
+        self.cli("todo", "review", "--project", "demo", "--id", "CODIGO", ok=False)
+
+    def test_todo_archive_is_reviewed_and_cannot_overwrite_or_lose_tasks(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        path.write_text(path.read_text() + (
+            "\n- [x] **PADRE** Conservar hasta cerrar su subtarea.\n"
+            "  - [ ] **HIJA** Subtarea abierta.\n"
+            "- [x] **KB-17** Probar la integración.\n"
+            "  Detalle de la tarea multilínea.\n"
+            "- [x] **KB-18** Espera un resumen.\n"
+        ))
+        self.cli("todo", "archive", "--project", "demo", "--id", "KB-18", "--dry-run", ok=False)
+        self.cli("todo", "summarize", "--project", "demo", "--id", "PADRE", "--summary", "Se conserva la tarea padre.")
+        self.cli("todo", "archive", "--project", "demo", "--id", "PADRE", "--dry-run", ok=False)
+        summary = "Se comprobó la integración con una prueba reproducible."
+        self.cli("todo", "summarize", "--project", "demo", "--id", "KB-17", "--summary", summary,
+                 "--evidence", "Prueba de integración")
+        before = path.read_text()
+        command = ("todo", "archive", "--project", "demo", "--id", "KB-17")
+        preview = self.cli(*command, "--dry-run").stdout
+        archive = self.repo / re.search(r"Archivo del lote · ([^\n]+)", preview)[1]
+        digest = re.search(r"Huella del archivado: ([a-f0-9]{64})", preview)[1]
+        self.assertIn(summary, preview)
+        self.assertNotIn("Detalle de la tarea multilínea", preview)
+        self.assertFalse(archive.exists())
+        self.assertEqual(path.read_text(), before)
+        path.write_text(before + "\nCambio posterior.\n")
+        self.cli(*command, "--approve", digest, ok=False)
+        self.assertFalse(archive.exists())
+        path.write_text(before)
+        archive.parent.mkdir(parents=True)
+        archive.write_text("Archivo preexistente.")
+        self.cli(*command, "--approve", digest, ok=False)
+        self.assertEqual(archive.read_text(), "Archivo preexistente.")
+        archive.unlink()
+        self.cli(*command, "--approve", digest)
+        self.assertIn("status: archived", archive.read_text())
+        self.assertIn("Prueba de integración", archive.read_text())
+        self.assertNotIn("Detalle de la tarea multilínea", archive.read_text())
+        self.assertIn("Subtarea abierta", path.read_text())
+        self.assertIn("Espera un resumen", path.read_text())
+        self.assertIn("../../knowledge/demo/history/", path.read_text())
+        self.assertNotIn("**KB-17**", path.read_text())
+        self.cli(*command, "--approve", digest, ok=False)
+        self.assertEqual(list(archive.parent.glob("*.md")), [archive])
         self.cli("validate")
 
     def test_promotion_and_metadata_only_consolidation(self):

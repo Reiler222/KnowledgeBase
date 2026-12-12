@@ -175,11 +175,15 @@ def add_candidate(root, config, args):
     current = existing.get(args.id)
     if current and current[0]["project"] != args.project:
         raise KBError("El identificador ya pertenece a otro proyecto.")
+    proposal_fields = ("project", "target", "proposal", "section", "promotion")
+    revision_fields = ("source", "verification", "base", "title", "reason")
     for previous, _ in existing.values():
-        if all(previous.get(key) == item.get(key) for key in ("project", "target", "proposal", "section", "promotion")):
-            if previous["id"] != args.id or not args.replace:
-                print(f"Ya existe un candidato con esa propuesta ({previous['id']}).")
+        if all(previous.get(key) == item.get(key) for key in proposal_fields):
+            if all(previous.get(key) == item.get(key) for key in revision_fields):
+                print(f"Ya existe un candidato idéntico ({previous['id']}).")
                 return
+            if previous["id"] != args.id or not args.replace:
+                raise KBError(f"La propuesta revisa el candidato {previous['id']}. Usa --id {previous['id']} --replace.")
     if current and not args.replace:
         raise KBError("El identificador ya existe. Usa --replace para actualizar el candidato.")
     write_text(root, path, raw, current[1] if current else None)

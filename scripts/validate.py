@@ -157,9 +157,9 @@ def render_indexes(config, documents):
     ]
     indexes, root_rows = {}, []
     for project, data in sorted(projects.items()):
-        entries = [doc for doc in eligible if project in doc.metadata["projects"]]
-        if not entries:
+        if not data["enabled"]:
             continue
+        entries = [doc for doc in eligible if project in doc.metadata["projects"]]
         project_index = f"projects/{project}/INDEX.md"
         topics = [f"knowledge/{project}/{topic}/" for topic in data.get("index_topics", [])]
         topics = sorted(
@@ -179,9 +179,11 @@ def render_indexes(config, documents):
             parent = next((other + "INDEX.md" for other in topics if topic != other and topic.startswith(other)), project_index)
             groups[parent].append(f"- {index_link(parent, page, title)}")
         name = data["name"]
-        indexes[project_index] = index_page(escape_markdown(name), groups[project_index])
+        indexes[project_index] = index_page(
+            escape_markdown(name), groups[project_index] or ["Todavía no hay conocimiento vigente."],
+        )
         root_rows.append(f"- {index_link('INDEX.md', project_index, name)} · {chr(96)}{project}{chr(96)}")
-    indexes["INDEX.md"] = index_page("Índice de conocimiento", root_rows or ["No hay proyectos con documentos vigentes."])
+    indexes["INDEX.md"] = index_page("Índice de conocimiento", root_rows or ["No hay proyectos habilitados."])
     return indexes
 
 

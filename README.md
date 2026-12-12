@@ -70,9 +70,25 @@ Busca por ID, título, etiquetas y cuerpo. La recuperación ordinaria y el índi
 
 `retrieval.max_documents` y `retrieval.max_chars` limitan la salida de cada ejecución, incluidos encabezados, referencias de fuentes, etiquetas, extractos y avisos. Los valores iniciales son tres documentos y 6.000 caracteres. La CLI indica las omisiones y puede acortar las referencias o el cuerpo para ajustarse al presupuesto. Con autorización explícita y `allow_explicit_override: true` puedes ampliar la consulta con `--max-documents`, `--max-chars`, `--include-unverified`, `--include-pending` o `show --include-inactive`. La configuración también permite incluir borradores sin verificar y candidatos por defecto. El [índice](INDEX.md) mantiene la selección ordinaria.
 
-Para Codex y ChatGPT, los tres documentos y 6.000 caracteres se cuentan en total para cada necesidad de información. Reutiliza lo ya leído, aplica el presupuesto restante a cualquier consulta adicional y pide autorización antes de ampliarlo. Este límite acumulado se aplica tanto a la CLI como al acceso directo a Markdown o GitHub. `reuse_session_context`, `automatic_full_context`, `automatic_refresh`, `acquisition` y `publication` expresan reglas de comportamiento.
+Para Codex y ChatGPT, el presupuesto ordinario por necesidad de información es de hasta **tres documentos de conocimiento**, **cuatro lecturas administrativas** y **6.000 caracteres acumulados**. La configuración y los índices cuentan como lecturas administrativas. Sus caracteres se suman a los del conocimiento, encabezados, fuentes y avisos. Reutiliza lo ya leído y pide autorización antes de superar cualquier límite. La CLI aplica sus límites por ejecución. Los asistentes cuentan el presupuesto acumulado, tanto al usar la CLI como al leer Markdown o GitHub. `reuse_session_context`, `automatic_full_context`, `automatic_refresh`, `acquisition` y `publication` expresan reglas de comportamiento.
 
-Si ya conoces el ID, abre `projects/PROJECT_ID/INDEX.md` o la ficha concreta. Usa el [MOC raíz](INDEX.md) para descubrir proyectos con documentos vigentes. Añade `index_topics: [tema, tema/subtema]` al registro de un proyecto para separar carpetas bajo `knowledge/PROJECT_ID/` cuando el volumen lo justifique. El índice padre enlaza el temático. Cuenta también la navegación dentro del presupuesto acumulado.
+Si ya conoces el ID, abre la ficha concreta o `projects/PROJECT_ID/INDEX.md`. El [MOC raíz](INDEX.md) permite descubrir proyectos habilitados, incluidos los que todavía carecen de documentos vigentes. Añade `index_topics: [tema, tema/subtema]` al registro para separar carpetas bajo `knowledge/PROJECT_ID/` cuando el volumen lo justifique. Se generan índices temáticos para carpetas con documentos vigentes.
+
+| Ruta hasta una nota | Lecturas administrativas si hace falta comprobar el registro | Documentos de conocimiento |
+| --- | ---: | ---: |
+| Ruta exacta conocida | 1, la entrada del proyecto en `config.yaml` | 1 |
+| Descubrir el proyecto | 3, registro, MOC raíz e índice del proyecto | 1 |
+| Descubrir el proyecto y bajar a un tema | 4, las anteriores más un subíndice | 1 |
+
+Si ya comprobaste la autorización o conoces una ruta intermedia, reutilízala. Sigue solo la rama temática relevante y consulta el registro por proyecto cuando puedas leerlo parcialmente.
+
+### Archivar tareas cerradas
+
+`todo review --project ID` muestra una selección acotada de tareas cerradas que aún necesitan un resumen. Usa `--id TAREA` para revisar una concreta. Puedes dar a las tareas un ID en negrita al principio de la línea, como `**KB-17**`. La CLI deriva un ID del título si falta.
+
+`todo summarize --project ID --id TAREA --summary 'Resultado breve'` asocia el resultado a la tarea. Intenta usar entre 80 y 150 caracteres y añade `--evidence REFERENCIA` cuando proceda. El formato Markdown admite los campos indentados `Resumen:` y `Evidencia:` en la propia tarea.
+
+`todo archive --project ID --id TAREA --dry-run` muestra el resumen, el archivo de destino y la huella. Repite la selección con `--approve HUELLA` para retirarla del TODO y guardar el resumen en un archivo nuevo bajo `knowledge/ID/history/`. Puedes repetir `--id` para formar un lote. Las tareas abiertas y las que aún necesitan resumen siguen en el TODO. Archiva las subtareas antes de su tarea padre. Git conserva el detalle de las versiones anteriores.
 
 ## Metadatos
 
@@ -98,7 +114,7 @@ python3 scripts/knowledge.py pending consolidate --dry-run --id renderizado
 python3 scripts/knowledge.py pending consolidate --id renderizado --approve HUELLA_DEL_LOTE
 ```
 
-Usa `--stdin` para pasar Markdown de varias líneas por la entrada estándar. `--title` es obligatorio al crear una nota o un ADR nuevo. El estado predeterminado es `unverified`. `--replace` permite actualizar un candidato con el mismo ID. El registro guarda una huella del documento de origen y detecta propuestas idénticas.
+Usa `--stdin` para pasar Markdown de varias líneas por la entrada estándar. `--title` es obligatorio al crear una nota o un ADR nuevo. El estado predeterminado es `unverified`. Si cambia la fuente, la verificación o la versión base de una propuesta existente, repite `pending add` con su ID original y `--replace`. Revisa y autoriza la huella del lote actualizado.
 
 Para activar y confirmar un borrador, prepara una propuesta con `pending add --promote`, el ID del candidato, el proyecto, la ruta, el motivo y una fuente que respalde la ficha completa. Revisa toda la ficha y su evidencia antes de autorizar la huella. Una aportación confirmada ordinaria conserva el estado del borrador.
 

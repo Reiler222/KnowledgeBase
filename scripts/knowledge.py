@@ -15,6 +15,7 @@ from string import Template
 sys.dont_write_bytecode = True
 
 import pending
+from todo import todo_command
 from records import (
     KBError, PROJECT_ID, PROJECT_TYPES, ROOT, VERIFICATIONS, Document, check_secrets,
     context_eligible, dump_yaml, git, normalize_repository, parse_config, parse_document,
@@ -474,6 +475,23 @@ def build_parser():
     validate.add_argument("--staged", action="store_true", help="valida la instantánea del índice de Git")
     commands.add_parser("doctor", help="revisa la configuración y el hook local")
 
+    todo = subcommands(commands.add_parser("todo", help="revisa y archiva tareas completadas"), "action")
+    review = todo.add_parser("review", help="muestra tareas cerradas que aún necesitan un resumen")
+    summarize = todo.add_parser("summarize", help="asocia un resumen a una tarea cerrada")
+    archive = todo.add_parser("archive", help="prepara o archiva un lote de tareas resumidas")
+    for command in (review, summarize, archive):
+        command.add_argument("--project", required=True, metavar="PROJECT_ID")
+    for command in (review, archive):
+        command.add_argument("--id", action="append", metavar="ID", help="selecciona tareas por ID")
+        command.add_argument("--limit", type=positive_int, metavar="N", help="tamaño del lote")
+        command.add_argument("--max-chars", type=positive_int, metavar="N", help="presupuesto de salida")
+    summarize.add_argument("--id", required=True, nargs=1, metavar="ID")
+    summarize.add_argument("--summary", required=True, metavar="TEXT", help="resultado breve de la tarea")
+    summarize.add_argument("--evidence", metavar="REFERENCE", help="referencia de apoyo")
+    mode = archive.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="muestra el lote sin escribir")
+    mode.add_argument("--approve", metavar="HASH", help="autoriza archivar un lote revisado")
+
     pending_commands = subcommands(commands.add_parser("pending", help="gestiona candidatos locales"), "action")
     add = pending_commands.add_parser("add", help="guarda una propuesta dentro del ámbito autorizado")
     add.add_argument("--id", required=True, metavar="ID", help="identificador del candidato")
@@ -527,6 +545,8 @@ def main(root=ROOT, argv=None):
             index_command(root, config, args.check)
         elif args.command == "doctor":
             doctor(root)
+        elif args.command == "todo":
+            todo_command(root, config, raw, args)
         elif args.action == "add":
             pending.add_candidate(root, config, args)
         elif args.action == "consolidate":
