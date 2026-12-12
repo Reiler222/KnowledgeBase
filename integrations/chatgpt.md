@@ -8,6 +8,6 @@ Incluye el remoto de KnowledgeBase y el ID del proyecto en las instrucciones del
 
 Pide archivos por ruta exacta y consulta solo las secciones necesarias. En la recuperación ordinaria, usa documentos activos y confirmados y ADR aceptados de los proyectos autorizados. Aplica el límite acumulado al leer desde GitHub.
 
-Después de un hito, prepara una propuesta Markdown con el ID, el proyecto, la ruta de destino, la fuente, el motivo, la fecha, la verificación y el cambio propuesto. El usuario o Codex puede guardarla como candidato local. Si el acceso de lectura está indisponible, pide solo fragmentos concretos autorizados.
+Después de un hito, prepara una propuesta Markdown con el ID, el proyecto, la ruta de destino, la fuente, el motivo, la fecha, la verificación y el cambio propuesto. Para una nota nueva usa `knowledge/PROJECT_ID/` y declara ese ID en sus metadatos `projects`. El usuario o Codex puede guardarla como candidato local. Si el acceso de lectura está indisponible, pide solo fragmentos concretos autorizados.
 
 Si en el futuro hay una herramienta con permiso de escritura, prepara primero el lote y pide autorización expresa. Escribe en una rama temporal de staging, recupera sus cambios localmente y revisa el diff. Ejecuta la validación local y la validación staged de la versión preparada antes de integrar en `main` con autorización. El flujo mantiene `main` como destino de integración local y las PR como operaciones explícitamente aprobadas. GitHub no ejecuta el hook de este clon.

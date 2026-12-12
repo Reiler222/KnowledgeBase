@@ -238,6 +238,10 @@ def validate_snapshot(files, errors=(), check_index=True):
     for path in files:
         paths.update(str(parent) for parent in PurePosixPath(path).parents)
     for path, content in sorted(files.items()):
+        if path.startswith("knowledge/") and not is_document(path):
+            parts = PurePosixPath(path).parts
+            if len(parts) < 3 or parts[1] not in config["projects"]:
+                errors.append(f"{path}: guarda el archivo en knowledge/PROJECT_ID/ con un proyecto registrado.")
         if content is None:
             continue
         kinds = secret_kinds(content)

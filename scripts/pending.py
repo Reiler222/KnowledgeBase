@@ -64,8 +64,8 @@ def parse_candidate(path, raw, config):
     project = item.get("project")
     if not isinstance(project, str) or project not in config["projects"]:
         raise KBError("El candidato no pertenece a un proyecto registrado.")
-    _, owner = document_type(item.get("target"))
-    if owner and project != owner:
+    kind, owner = document_type(item.get("target"))
+    if project != owner and (kind != "knowledge" or item.get("base") is None):
         raise KBError("El candidato apunta a la carpeta de otro proyecto.")
     source = item.get("source")
     if (
@@ -127,13 +127,16 @@ def add_candidate(root, config, args):
     require_project(config, args.project)
     path = candidate_path(args.id)
     kind, owner = document_type(args.target)
-    if owner and args.project != owner:
+    if kind != "knowledge" and args.project != owner:
         raise KBError("El candidato apunta a la carpeta de otro proyecto.")
     require_shared_path(root, args.target)
     base = read_text(root, args.target)
     doc = target_document(args.target, base, config, args.project)
-    if base is None and (kind in PROJECT_TYPES.values() or not args.title):
-        raise KBError("Para un documento nuevo usa --title, o crea la ficha del proyecto con project new.")
+    if base is None:
+        if args.project != owner:
+            raise KBError("El candidato apunta a la carpeta de otro proyecto.")
+        if kind in PROJECT_TYPES.values() or not args.title:
+            raise KBError("Para un documento nuevo usa --title, o crea la ficha del proyecto con project new.")
     proposal = (args.text if args.text is not None else sys.stdin.read()).replace("\r\n", "\n").strip()
     item = {
         "id": args.id, "project": args.project, "target": args.target, "proposal": proposal,

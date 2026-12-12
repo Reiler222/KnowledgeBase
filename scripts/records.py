@@ -364,15 +364,19 @@ def document_type(relative):
     parts = safe_parts(relative)
     if not relative.endswith(".md"):
         raise KBError("El documento objetivo debe ser Markdown (.md).")
-    if parts[0] == "knowledge" and len(parts) >= 2:
-        if all(FILE_STEM.fullmatch(part) for part in (*parts[1:-1], parts[-1][:-3])):
-            return "knowledge", None
+    if parts[0] == "knowledge":
+        if (
+            len(parts) >= 3 and PROJECT_ID.fullmatch(parts[1])
+            and all(FILE_STEM.fullmatch(part) for part in (*parts[2:-1], parts[-1][:-3]))
+        ):
+            return "knowledge", parts[1]
+        raise KBError("Guarda las notas en knowledge/PROJECT_ID/ con un nombre de archivo válido.")
     if parts[0] == "projects" and len(parts) >= 3 and PROJECT_ID.fullmatch(parts[1]):
         if len(parts) == 3 and parts[2] in PROJECT_TYPES:
             return PROJECT_TYPES[parts[2]], parts[1]
         if len(parts) == 4 and parts[2] == "decisions" and FILE_STEM.fullmatch(parts[3][:-3]):
             return "adr", parts[1]
-    raise KBError("Ruta de documento no admitida. Usa knowledge/ o la estructura de projects/.")
+    raise KBError("Ruta de documento no admitida. Usa knowledge/PROJECT_ID/ o la estructura de projects/.")
 
 
 @dataclass

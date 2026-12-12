@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from records import KBError, dump_yaml, normalize_repository, read_yaml, render_document
+from records import KBError, PROJECT_TYPES, dump_yaml, normalize_repository, read_yaml, render_document
 
 
 class KnowledgeBaseTests(unittest.TestCase):
@@ -32,12 +32,18 @@ class KnowledgeBaseTests(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "pruebas@example.invalid",
             "KNOWLEDGEBASE_PYTHON": sys.executable,
         }
-        for path in (".gitignore", "config.yaml", "requirements.txt"):
+        for path in (".gitignore", "requirements.txt"):
             shutil.copy2(ROOT / path, self.repo / path)
-        for directory in ("scripts", "templates", ".githooks"):
+        config = read_yaml((ROOT / "config.yaml").read_text(encoding="utf-8"))
+        config["projects"] = {}
+        self.write("config.yaml", dump_yaml(config))
+        for directory in ("scripts", ".githooks"):
             shutil.copytree(
                 ROOT / directory, self.repo / directory, ignore=shutil.ignore_patterns("__pycache__"),
             )
+        (self.repo / "templates").mkdir()
+        for filename in PROJECT_TYPES:
+            shutil.copy2(ROOT / "templates" / filename, self.repo / "templates" / filename)
         self.git("init", "-q")
         self.cli("index")
 
@@ -64,7 +70,7 @@ class KnowledgeBaseTests(unittest.TestCase):
     def register(self, project="demo", repo="example-user/demo"):
         self.cli("project", "register", project, "--repo", repo)
 
-    def document(self, path="knowledge/notas.md", identifier="knowledge.notas", project="demo", **metadata):
+    def document(self, path="knowledge/demo/notas.md", identifier="knowledge.notas", project="demo", **metadata):
         data = {
             "id": identifier, "title": "Cámara isométrica", "type": "knowledge",
             "projects": [project], "updated": "2026-12-11", "status": "active",
@@ -75,7 +81,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         body = metadata.pop("body", "Las capas estáticas se agrupan.")
         return self.write(path, render_document({**data, **metadata}, body))
 
-    def add(self, candidate="camara", target="knowledge/camara.md", proposal="Renderizar desde una cámara fija.",
+    def add(self, candidate="camara", target="knowledge/demo/camara.md", proposal="Renderizar desde una cámara fija.",
             section=None, **kwargs):
         args = (
             "--id", candidate, "--project", "demo", "--target", target, "--title", "Cámara fija",
@@ -222,7 +228,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         from records import parse_document
         config = read_yaml((self.repo / "config.yaml").read_text())
         path = self.document()
-        doc = parse_document("knowledge/notas.md", path.read_text(), config)
+        doc = parse_document("knowledge/demo/notas.md", path.read_text(), config)
         self.assertEqual(doc.id, "knowledge.notas")
         self.assertEqual(doc.body, "Las capas estáticas se agrupan.")
         for invalid in (
@@ -233,15 +239,41 @@ class KnowledgeBaseTests(unittest.TestCase):
             path.read_text().replace("projects:", "proyectos:"),
         ):
             with self.assertRaises(KBError):
-                parse_document("knowledge/notas.md", invalid, config)
-        self.document("knowledge/duplicado.md")
+                parse_document("knowledge/demo/notas.md", invalid, config)
+        self.document("knowledge/demo/duplicado.md")
         self.assertIn("duplicado", self.cli("validate", ok=False).stderr)
         self.cli("index", ok=False)
         self.cli("show", "knowledge.notas", ok=False)
 
+    def test_knowledge_requires_a_registered_project_directory(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        loose = self.document("knowledge/suelta.md", "knowledge.suelta")
+        misplaced = self.document("knowledge/otro/ajena.md", "knowledge.ajena")
+        asset = self.write("knowledge/adjunto.bin", "datos\0")
+        result = self.cli("validate", ok=False).stderr
+        self.assertIn("knowledge/suelta.md: Guarda las notas en knowledge/PROJECT_ID/", result)
+        self.assertIn("knowledge/otro/ajena.md: projects debe incluir", result)
+        self.assertIn("knowledge/adjunto.bin: guarda el archivo en knowledge/PROJECT_ID/", result)
+        for path in (loose, misplaced, asset):
+            path.unlink()
+
+        self.add(target="knowledge/suelta.md", ok=False)
+        self.add(target="knowledge/otro/nueva.md", ok=False)
+        shared = "knowledge/otro/detalles/compartida.md"
+        self.document(shared, "knowledge.compartida", projects=["otro", "demo"])
+        self.cli("index")
+        for project in ("demo", "otro"):
+            result = self.cli("show", "knowledge.compartida", "--project", project).stdout
+            self.assertIn(shared, result)
+        self.add(target=shared)
+        _, diff = self.approval()
+        self.assertIn(shared, diff)
+        self.cli("validate")
+
     def test_validate_references_and_relative_links(self):
         self.register()
-        self.document("knowledge/nota con espacios.md", "knowledge.nota")
+        self.document("knowledge/demo/nota con espacios.md", "knowledge.nota")
         self.document(related=["knowledge.nota"], body="[Nota](nota%20con%20espacios.md#encabezado)")
         self.cli("index")
         self.cli("validate")
@@ -261,15 +293,15 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.register()
         self.register("otro", "example-user/otro")
         self.document(identifier="knowledge.activo")
-        self.document("knowledge/otro.md", "knowledge.otro", "otro")
-        self.document("knowledge/borrador.md", "knowledge.borrador", verification="unverified", status="draft")
-        self.document("knowledge/disputado.md", "knowledge.disputado", verification="disputed")
-        self.document("knowledge/archivado.md", "knowledge.archivado", status="archived")
+        self.document("knowledge/otro/otro.md", "knowledge.otro", "otro")
+        self.document("knowledge/demo/borrador.md", "knowledge.borrador", verification="unverified", status="draft")
+        self.document("knowledge/demo/disputado.md", "knowledge.disputado", verification="disputed")
+        self.document("knowledge/demo/archivado.md", "knowledge.archivado", status="archived")
         self.document(
             "projects/demo/decisions/antiguo.md", "knowledge.sustituido", type="adr", status="deprecated",
             decision_status="superseded",
         )
-        self.document("knowledge/etiqueta.md", "knowledge.tecnica", title="Técnica", tags=["renderizado"])
+        self.document("knowledge/demo/etiqueta.md", "knowledge.tecnica", title="Técnica", tags=["renderizado"])
         self.assertIn("knowledge.tecnica", self.cli("search", "renderizado", "--project", "demo").stdout)
         self.assertIn("knowledge.activo", self.cli("search", "CAPAS", "--project", "demo").stdout)
         output = self.cli("search", "camara isometrica", "--project", "demo").stdout
@@ -282,7 +314,7 @@ class KnowledgeBaseTests(unittest.TestCase):
 
     def test_only_current_verified_documents_and_accepted_adrs_are_ordinary_context(self):
         self.register()
-        self.document("knowledge/obsoleto.md", "knowledge.obsoleto", status="deprecated")
+        self.document("knowledge/demo/obsoleto.md", "knowledge.obsoleto", status="deprecated")
         for decision in ("proposed", "accepted"):
             self.document(
                 f"projects/demo/decisions/{decision}.md", f"project.demo.adr.{decision}",
@@ -323,11 +355,11 @@ class KnowledgeBaseTests(unittest.TestCase):
     def test_retrieval_limits_include_metadata_and_notice(self):
         self.register()
         for index in range(5):
-            self.document(f"knowledge/nota-{index}.md", f"knowledge.nota-{index}")
+            self.document(f"knowledge/demo/nota-{index}.md", f"knowledge.nota-{index}")
         result = self.cli("context", "--project", "demo").stdout
         self.assertEqual(result.count("[knowledge."), 3)
         self.assertIn("omitió", result)
-        self.document("knowledge/nota-0.md", "knowledge.nota-0", body="A" * 8000)
+        self.document("knowledge/demo/nota-0.md", "knowledge.nota-0", body="A" * 8000)
         for limit in (1, 60, 130, 300, 6000):
             output = self.cli("context", "--project", "demo", "--max-chars", str(limit)).stdout
             self.assertLessEqual(len(output), limit)
@@ -343,8 +375,8 @@ class KnowledgeBaseTests(unittest.TestCase):
 
     def test_index_deterministic_and_check_read_only(self):
         self.register()
-        self.document("knowledge/z.md", "knowledge.z")
-        self.document("knowledge/a con espacio.md", "knowledge.a")
+        self.document("knowledge/demo/z.md", "knowledge.z")
+        self.document("knowledge/demo/a con espacio.md", "knowledge.a")
         before = (self.repo / "INDEX.md").read_bytes()
         self.cli("index", "--check", ok=False)
         self.assertEqual((self.repo / "INDEX.md").read_bytes(), before)
@@ -360,7 +392,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.register()
         self.cli("project", "new", "../fuera", ok=False)
         self.add(target="knowledge/../../fuera.md", ok=False)
-        self.add(target="knowledge/venv/nota.md", ok=False)
+        self.add(target="knowledge/demo/venv/nota.md", ok=False)
         self.add(candidate="../fuera", ok=False)
         outside = self.temp / "fuera"
         outside.mkdir()
@@ -394,16 +426,16 @@ class KnowledgeBaseTests(unittest.TestCase):
     def test_consolidation_dry_run_approval_and_retry(self):
         self.register()
         self.add()
-        self.add(candidate="otra", target="knowledge/perspectiva.md", proposal="Limitar la perspectiva.")
+        self.add(candidate="otra", target="knowledge/demo/perspectiva.md", proposal="Limitar la perspectiva.")
         before = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
         approval, diff = self.approval()
-        self.assertIn("knowledge/camara.md", diff)
+        self.assertIn("knowledge/demo/camara.md", diff)
         self.assertIn("INDEX.md", diff)
         self.cli("pending", "consolidate", "--approve", "huella-inválida", ok=False)
         after = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
         self.assertEqual(after, before)
         self.cli("pending", "consolidate", "--approve", approval)
-        self.assertIn("cámara fija", self.cli("show", "knowledge.camara").stdout)
+        self.assertIn("cámara fija", self.cli("show", "knowledge.demo-camara").stdout)
         self.cli("validate")
         self.assertTrue((self.repo / ".pending/camara.yaml").exists())
         self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
@@ -411,9 +443,9 @@ class KnowledgeBaseTests(unittest.TestCase):
     def test_consolidation_stale_or_conflicting_proposals(self):
         self.register()
         existing = self.document()
-        self.add(target="knowledge/notas.md")
+        self.add(target="knowledge/demo/notas.md")
         older_hash, _ = self.approval()
-        self.add(candidate="otro", target="knowledge/notas.md", proposal="Usar otra cámara.")
+        self.add(candidate="otro", target="knowledge/demo/notas.md", proposal="Usar otra cámara.")
         result = self.cli("pending", "consolidate", "--dry-run", ok=False)
         self.assertIn("dos propuestas", result.stderr)
         existing.write_text(existing.read_text() + "\nModificación intermedia.\n")
@@ -429,9 +461,9 @@ class KnowledgeBaseTests(unittest.TestCase):
             "## Validación\n\nPrueba conservada."
         ))
         before = path.read_text()
-        self.add(target="knowledge/notas.md", section="## Ausente", ok=False)
-        self.add(target="knowledge/notas.md", section="## Configuración", proposal="## Otra sección", ok=False)
-        self.add(target="knowledge/notas.md", section="## Configuración", proposal="Modo corregido.")
+        self.add(target="knowledge/demo/notas.md", section="## Ausente", ok=False)
+        self.add(target="knowledge/demo/notas.md", section="## Configuración", proposal="## Otra sección", ok=False)
+        self.add(target="knowledge/demo/notas.md", section="## Configuración", proposal="Modo corregido.")
         approval, diff = self.approval("--id", "camara")
         self.assertIn("-Modo anterior.", diff)
         self.assertIn("+Modo corregido.", diff)
@@ -464,7 +496,7 @@ class KnowledgeBaseTests(unittest.TestCase):
     def test_pending_cleanup_verifies_publication_or_requires_explicit_discard(self):
         self.register()
         self.add()
-        self.add(candidate="otra", target="knowledge/perspectiva.md", proposal="Limitar la perspectiva.")
+        self.add(candidate="otra", target="knowledge/demo/perspectiva.md", proposal="Limitar la perspectiva.")
         candidates = self.repo / ".pending"
         approval, _ = self.approval("--id", "camara")
         self.cli("pending", "consolidate", "--id", "camara", "--approve", approval)
@@ -508,7 +540,7 @@ class KnowledgeBaseTests(unittest.TestCase):
 
     def test_staged_partial_and_unstaged_index_changes(self):
         self.register()
-        path = self.document("knowledge/nota con espacios.md")
+        path = self.document("knowledge/demo/nota con espacios.md")
         self.stage_valid_repo()
         index_before = (self.repo / ".git/index").read_bytes()
         good = path.read_text()
@@ -523,22 +555,22 @@ class KnowledgeBaseTests(unittest.TestCase):
 
     def test_staged_detects_renames_deletions_duplicates_and_intent_to_add(self):
         self.register()
-        self.document("knowledge/nota inicial.md")
+        self.document("knowledge/demo/nota inicial.md")
         self.stage_valid_repo()
         self.git("commit", "-qm", "Base sintética")
-        self.write("knowledge/pendiente.md", "Sin metadatos")
-        self.git("add", "-N", "knowledge/pendiente.md")
+        self.write("knowledge/demo/pendiente.md", "Sin metadatos")
+        self.git("add", "-N", "knowledge/demo/pendiente.md")
         self.cli("validate", "--staged")
-        (self.repo / "knowledge/pendiente.md").unlink()
-        self.git("mv", "knowledge/nota inicial.md", "knowledge/nota final.md")
+        (self.repo / "knowledge/demo/pendiente.md").unlink()
+        self.git("mv", "knowledge/demo/nota inicial.md", "knowledge/demo/nota final.md")
         self.assertIn("INDEX.md", self.cli("validate", "--staged", ok=False).stderr)
         self.stage_valid_repo()
         self.cli("validate", "--staged")
-        self.document("knowledge/duplicado.md")
-        self.git("add", "knowledge/duplicado.md")
+        self.document("knowledge/demo/duplicado.md")
+        self.git("add", "knowledge/demo/duplicado.md")
         self.assertIn("duplicado", self.cli("validate", "--staged", ok=False).stderr)
-        self.git("rm", "-f", "knowledge/duplicado.md")
-        self.git("rm", "-f", "knowledge/nota final.md")
+        self.git("rm", "-f", "knowledge/demo/duplicado.md")
+        self.git("rm", "-f", "knowledge/demo/nota final.md")
         self.cli("validate", "--staged", ok=False)
         self.stage_valid_repo()
         self.cli("validate", "--staged")
@@ -569,7 +601,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         first = self.git("commit", "-qm", "Versión válida preparada")
         self.assertIn("Validación correcta", first.stdout + first.stderr)
         previous = self.git("rev-parse", "HEAD").stdout
-        self.git("add", "knowledge/notas.md")
+        self.git("add", "knowledge/demo/notas.md")
         path.write_text(good)
         result = self.git("commit", "-qm", "Versión inválida preparada", ok=False)
         self.assertIn("Estado de ciclo", result.stderr)

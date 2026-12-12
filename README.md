@@ -35,6 +35,8 @@ Desde la raíz de KnowledgeBase, registra el proyecto autorizado y crea sus fich
 
 Anota tareas e ideas futuras en el `TODO.md` del proyecto. `project new` también lo añade a los proyectos existentes que aún carezcan de él.
 
+Guarda las notas en `knowledge/PROJECT_ID/`, por ejemplo `knowledge/ejemplo/renderizado.md`. El ID de la carpeta debe figurar en los metadatos `projects`. Una nota compartida puede incluir otros IDs en esa lista y aparecer en el índice de cada proyecto autorizado desde un único archivo. Si mueves una nota, conserva su ID de documento, actualiza sus enlaces y candidatos, y vuelve a generar el índice.
+
 ### Agrupar varios repositorios
 
 Cada toolkit puede seguir en su propio repositorio. Usa un proyecto común en KnowledgeBase para guardar las decisiones y convenciones que comparten. Puedes crearlo sin repositorios y añadirlos a medida que los necesites.
@@ -82,7 +84,7 @@ Tras un hito significativo, conserva requisitos confirmados, decisiones duradera
 
 ```bash
 python3 scripts/knowledge.py pending add --id renderizado --project ejemplo \
-  --target knowledge/renderizado.md --title 'Renderizado isométrico' \
+  --target knowledge/ejemplo/renderizado.md --title 'Renderizado isométrico' \
   --text 'Agrupar las capas estáticas reduce el trabajo por fotograma.' \
   --source 'Revisión del código y prueba de renderizado del proyecto' \
   --source-type test --reason 'Conservar una técnica reutilizable' --verification confirmed
