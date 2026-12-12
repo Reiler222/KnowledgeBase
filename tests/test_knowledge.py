@@ -321,7 +321,7 @@ class KnowledgeBaseTests(unittest.TestCase):
                 type="adr", decision_status=decision,
             )
         self.cli("index")
-        index = (self.repo / "INDEX.md").read_text()
+        index = (self.repo / "projects/demo/INDEX.md").read_text()
         for output in (index, self.cli("context", "--project", "demo").stdout,
                        self.cli("search", "cámara", "--project", "demo", "--include-unverified").stdout):
             self.assertIn("project.demo.adr.accepted", output)
@@ -381,12 +381,133 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("index", "--check", ok=False)
         self.assertEqual((self.repo / "INDEX.md").read_bytes(), before)
         self.cli("index")
-        after = (self.repo / "INDEX.md").read_text()
+        self.assertIn("projects/demo/INDEX.md", (self.repo / "INDEX.md").read_text())
+        self.assertNotIn("knowledge.a", (self.repo / "INDEX.md").read_text())
+        after = (self.repo / "projects/demo/INDEX.md").read_text()
         self.assertLess(after.index("knowledge.a"), after.index("knowledge.z"))
         self.assertIn("a%20con%20espacio.md", after)
         self.cli("index")
         self.cli("index", "--check")
-        self.assertEqual((self.repo / "INDEX.md").read_text(), after)
+        self.assertEqual((self.repo / "projects/demo/INDEX.md").read_text(), after)
+
+    def test_project_and_topic_indexes_preserve_scope_without_duplicate_rows(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        self.register("vacio", "example-user/vacio")
+        config_path = self.repo / "config.yaml"
+        config = read_yaml(config_path.read_text())
+        config["projects"]["demo"]["index_topics"] = ["arte", "arte/camara", "vacio"]
+        config_path.write_text(dump_yaml(config))
+        shared = "knowledge/demo/arte/camara/nota.md"
+        self.document(shared, "knowledge.compartida", projects=["demo", "otro"])
+        self.document("knowledge/demo/arte/render.md", "knowledge.render")
+        self.cli("index")
+        project = (self.repo / "projects/demo/INDEX.md").read_text()
+        topic = (self.repo / "knowledge/demo/arte/INDEX.md").read_text()
+        leaf = self.repo / "knowledge/demo/arte/camara/INDEX.md"
+        self.assertIn("arte/INDEX.md", project)
+        self.assertNotIn("knowledge.render", project)
+        self.assertIn("camara/INDEX.md", topic)
+        self.assertNotIn("knowledge.compartida", topic)
+        original = leaf.read_bytes()
+        self.assertIn(b"knowledge.compartida", original)
+        self.assertIn(shared, (self.repo / "projects/otro/INDEX.md").read_text())
+        self.assertFalse((self.repo / "projects/vacio/INDEX.md").exists())
+        self.assertFalse((self.repo / "knowledge/demo/vacio/INDEX.md").exists())
+        self.cli("validate")
+        self.git("add", "--all")
+        leaf.unlink()
+        self.assertIn("faltante", self.cli("validate", ok=False).stderr)
+        self.cli("validate", "--staged")
+        self.git("add", "-u", "--", str(leaf.relative_to(self.repo)))
+        self.assertIn("faltante", self.cli("validate", "--staged", ok=False).stderr)
+        self.cli("index")
+        self.assertEqual(leaf.read_bytes(), original)
+        self.cli("project", "disable", "otro")
+        self.assertIn("huérfano", self.cli("validate", ok=False).stderr)
+        self.cli("index")
+        self.assertFalse(leaf.exists())
+        self.assertFalse((self.repo / "projects/otro/INDEX.md").exists())
+        self.cli("validate")
+
+    def test_retrieval_reserves_body_space_and_warns_without_showing_invalid_files(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        self.document(body="Contexto " * 120 + "HALLAZGO TARDÍO explica el resultado.", sources=[
+            {"type": "test", "reference": "Referencia larga " * 150},
+            {"type": "test", "reference": "Hallazgo tardío · prueba de aceptación"},
+        ])
+        self.document("knowledge/demo/duplicado-a.md", "knowledge.duplicada")
+        self.document("knowledge/demo/duplicado-b.md", "knowledge.duplicada")
+        self.write("knowledge/otro/dato-ajeno.md", "Contenido fuera del ámbito.")
+        command = ("search", "hallazgo tardío", "--project", "demo", "--max-chars")
+        output = self.cli(*command, "350").stdout
+        self.assertLessEqual(len(output), 350)
+        self.assertIn("HALLAZGO TARDÍO explica", output)
+        self.assertIn("prueba de aceptación", output)
+        self.assertIn("IDs duplicados", output)
+        self.assertNotIn("dato-ajeno", output)
+        self.assertNotIn("knowledge.duplicada", output)
+        self.assertEqual(self.cli(*command, "1").stdout, "⚠")
+
+    def test_project_delete_previews_and_preserves_shared_notes(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        owned = self.document()
+        shared = self.document("knowledge/otro/compartida.md", "knowledge.compartida", projects=["otro", "demo"])
+        self.add()
+        self.cli("project", "new", "demo")
+        self.cli("index")
+        protected = self.document("knowledge/demo/protegida.md", "knowledge.protegida", projects=["demo", "otro"])
+        self.assertIn("mueve el archivo compartido", self.cli("project", "delete", "demo", ok=False).stderr)
+        self.assertTrue(protected.exists())
+        protected.unlink()
+        preview = self.cli("project", "delete", "demo").stdout
+        for path in ("projects/demo/CONTEXT.md", "knowledge/demo/notas.md", ".pending/camara.yaml"):
+            self.assertIn(path, preview)
+        approval = re.search(r"Huella del borrado: ([a-f0-9]{64})", preview)[1]
+        self.assertTrue(owned.exists())
+        self.cli("project", "delete", "demo", "--approve", "inválida", ok=False)
+        self.assertTrue(owned.exists())
+        self.cli("project", "delete", "demo", "--approve", approval)
+        self.assertFalse(owned.exists())
+        self.assertFalse((self.repo / ".pending/camara.yaml").exists())
+        self.assertIn("knowledge.compartida", shared.read_text())
+        self.assertNotIn("  - demo", shared.read_text())
+        self.cli("validate")
+
+    def test_promotion_and_metadata_only_consolidation(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        draft = self.repo / "projects/demo/CONTEXT.md"
+        target = "projects/demo/CONTEXT.md"
+        draft.write_text(draft.read_text() + "\nEvidencia de funcionamiento.\n")
+        self.add(target=target, proposal="Evidencia de funcionamiento.")
+        approval, diff = self.approval("--id", "camara")
+        self.assertIn("Prueba de cámara", diff)
+        self.assertNotIn("+Evidencia de funcionamiento.", diff)
+        self.cli("pending", "consolidate", "--id", "camara", "--approve", approval)
+        self.assertIn("status: draft", draft.read_text())
+        self.assertIn("verification: unverified", draft.read_text())
+        self.cli("show", "project.demo.context", ok=False)
+        self.cli(
+            "pending", "add", "--promote", "--id", "promocion", "--project", "demo", "--target", target,
+            "--source-type", "test", "--source", "Revisión completa de la ficha",
+            "--reason", "Validar toda la ficha",
+        )
+        approval, diff = self.approval("--id", "promocion")
+        self.assertIn("+status: active", diff)
+        self.assertIn("+verification: confirmed", diff)
+        self.assertIn("projects/demo/INDEX.md", diff)
+        self.assertIn("status: draft", draft.read_text())
+        self.cli("pending", "consolidate", "--id", "promocion", "--approve", approval)
+        self.assertEqual(draft.read_text().count("Evidencia de funcionamiento."), 1)
+        self.assertIn("Revisión completa de la ficha", self.cli("show", "project.demo.context").stdout)
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+        self.stage_valid_repo()
+        self.git("commit", "-qm", "Promoción y evidencia publicadas")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.cli("pending", "published", "--id", "camara", "--id", "promocion", "--confirm")
 
     def test_prevent_traversal_and_symbolic_paths(self):
         self.register()

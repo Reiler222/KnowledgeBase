@@ -149,6 +149,10 @@ def write_text(root, relative, content, expected=None):
     path = safe_path(root, relative)
     if read_text(root, relative) != expected:
         raise KBError(f"{relative} ha cambiado. Revisa los cambios antes de repetir la operación.")
+    if content is None:
+        if expected is not None:
+            path.unlink()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(suffix=".tmp", dir=path.parent)
     try:
@@ -267,6 +271,13 @@ def parse_config(text):
             project_repositories(data)
         except KBError as error:
             raise KBError(f"Registro inválido para {project}. {error}") from None
+        topics = data.get("index_topics", [])
+        if not isinstance(topics, list) or any(
+            not isinstance(topic, str) or not topic
+            or any(not FILE_STEM.fullmatch(part) for part in topic.split("/"))
+            for topic in topics
+        ) or len(topics) != len(set(topics)):
+            raise KBError(f"index_topics de {project} debe contener rutas temáticas relativas y únicas.")
 
     settings = {
         "retrieval": {
@@ -362,6 +373,8 @@ def resolve_project(root, config, path):
 
 def document_type(relative):
     parts = safe_parts(relative)
+    if is_index(relative):
+        raise KBError("El índice se genera automáticamente.")
     if not relative.endswith(".md"):
         raise KBError("El documento objetivo debe ser Markdown (.md).")
     if parts[0] == "knowledge":
@@ -453,7 +466,15 @@ def render_document(data, body):
 
 
 def is_document(path):
-    return path.startswith(("projects/", "knowledge/")) and path.lower().endswith(".md")
+    return path.startswith(("projects/", "knowledge/")) and path.lower().endswith(".md") and not is_index(path)
+
+
+def is_index(path):
+    parts = PurePosixPath(path).parts
+    return path == "INDEX.md" or (
+        len(parts) >= 3 and parts[-1] == "INDEX.md"
+        and (parts[0] == "projects" and len(parts) == 3 or parts[0] == "knowledge" and len(parts) >= 4)
+    )
 
 
 def context_eligible(document, include_unverified=False, include_inactive=False):

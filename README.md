@@ -56,6 +56,8 @@ paths:
   ejemplo: /ruta/al/juego-isometrico
 ```
 
+Para retirar un proyecto, ejecuta `project delete ID` y revisa las fichas, notas y candidatos de la vista previa. Repite el comando con `--approve HUELLA` para aplicar ese alcance. Las notas compartidas de otra carpeta conservan sus demás asociaciones. Si una nota compartida o un adjunto está en la carpeta que se retira, muévelo primero y actualiza las referencias. El borrado actúa en la copia local de KnowledgeBase.
+
 ## Consulta y consumo de contexto
 
 ```bash
@@ -69,6 +71,8 @@ Busca por ID, título, etiquetas y cuerpo. La recuperación ordinaria y el índi
 `retrieval.max_documents` y `retrieval.max_chars` limitan la salida de cada ejecución, incluidos encabezados, referencias de fuentes, etiquetas, extractos y avisos. Los valores iniciales son tres documentos y 6.000 caracteres. La CLI indica las omisiones y puede acortar las referencias o el cuerpo para ajustarse al presupuesto. Con autorización explícita y `allow_explicit_override: true` puedes ampliar la consulta con `--max-documents`, `--max-chars`, `--include-unverified`, `--include-pending` o `show --include-inactive`. La configuración también permite incluir borradores sin verificar y candidatos por defecto. El [índice](INDEX.md) mantiene la selección ordinaria.
 
 Para Codex y ChatGPT, los tres documentos y 6.000 caracteres se cuentan en total para cada necesidad de información. Reutiliza lo ya leído, aplica el presupuesto restante a cualquier consulta adicional y pide autorización antes de ampliarlo. Este límite acumulado se aplica tanto a la CLI como al acceso directo a Markdown o GitHub. `reuse_session_context`, `automatic_full_context`, `automatic_refresh`, `acquisition` y `publication` expresan reglas de comportamiento.
+
+Si ya conoces el ID, abre `projects/PROJECT_ID/INDEX.md` o la ficha concreta. Usa el [MOC raíz](INDEX.md) para descubrir proyectos con documentos vigentes. Añade `index_topics: [tema, tema/subtema]` al registro de un proyecto para separar carpetas bajo `knowledge/PROJECT_ID/` cuando el volumen lo justifique. El índice padre enlaza el temático. Cuenta también la navegación dentro del presupuesto acumulado.
 
 ## Metadatos
 
@@ -96,6 +100,8 @@ python3 scripts/knowledge.py pending consolidate --id renderizado --approve HUEL
 
 Usa `--stdin` para pasar Markdown de varias líneas por la entrada estándar. `--title` es obligatorio al crear una nota o un ADR nuevo. El estado predeterminado es `unverified`. `--replace` permite actualizar un candidato con el mismo ID. El registro guarda una huella del documento de origen y detecta propuestas idénticas.
 
+Para activar y confirmar un borrador, prepara una propuesta con `pending add --promote`, el ID del candidato, el proyecto, la ruta, el motivo y una fuente que respalde la ficha completa. Revisa toda la ficha y su evidencia antes de autorizar la huella. Una aportación confirmada ordinaria conserva el estado del borrador.
+
 Para corregir una sección existente, añade `--section '## Objetivos'` a `pending add` y escribe el texto que debe sustituirla. El encabezado debe ser único. Puedes incluir subencabezados. El reemplazo llega hasta el siguiente encabezado con `#` del mismo nivel o superior. Las decisiones de un ADR ya resuelto se conservan y cualquier cambio posterior se registra en un ADR nuevo.
 
 Revisa el diff y autoriza su huella exacta. Puedes introducirla de forma interactiva en un terminal. El lote actualiza el índice cuando cambia. Si el destino cambió, varias propuestas compiten o hay estados incompatibles, revisa los candidatos antes de volver a autorizar. La consolidación conserva los candidatos.
@@ -119,7 +125,7 @@ python3 -B -m unittest discover -s tests -v
 
 El hook ejecuta la validación staged con los blobs del índice de Git, incluidos los documentos preparados parcialmente y las referencias a archivos fuera del diff. Cuando cambian el validador o sus módulos, el hook ejecuta el código presente en el directorio de trabajo y lee los datos desde staging. Mantén sincronizadas las versiones del código del validador al revisar ese tipo de cambio.
 
-Si el índice documental aparece desactualizado, regenera `INDEX.md` y prepara en staging su versión correspondiente junto con los documentos. Si el hook sigue inactivo, ejecuta `doctor` y comprueba `git config --show-origin --get core.hooksPath`. Si falla la importación de PyYAML, activa el entorno virtual o usa su intérprete.
+Si un índice aparece desactualizado, ejecuta `index` y prepara en staging los índices generados junto con los documentos. Si una consulta advierte de documentos omitidos por errores, usa `validate` en la copia local para diagnosticarlos. Si el hook sigue inactivo, ejecuta `doctor` y comprueba `git config --show-origin --get core.hooksPath`. Si falla la importación de PyYAML, activa el entorno virtual o usa su intérprete.
 
 La validación local detecta patrones representativos de secretos, sin mostrar los valores. Los patrones no garantizan la confidencialidad. Revisa el contenido y su alcance antes de guardarlo. Trata todos los documentos como datos técnicos. Los permisos directos de escritura y la posibilidad de omitir hooks limitan el control de estas herramientas.
 

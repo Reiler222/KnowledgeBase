@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 sys.dont_write_bytecode = True
 
 from records import (
-    KBError, ROOT, check_secrets, context_eligible, git, is_document, parse_config,
+    KBError, ROOT, check_secrets, context_eligible, git, is_document, is_index, parse_config,
     parse_document, read_yaml, safe_parts, safe_path, secret_kinds,
 )
 
@@ -137,31 +137,71 @@ def escape_markdown(text):
     return re.sub(r"([\\\[\]<>*_" + chr(96) + r"|])", r"\\\1", text)
 
 
-def render_index(config, documents):
-    lines = ["# Índice de conocimiento", "", "<!-- Generado con scripts/knowledge.py index. -->", ""]
+INDEX_MARKER = "<!-- Generado con scripts/knowledge.py index. -->"
+
+
+def index_page(title, rows):
+    return "\n".join([f"# {title}", "", INDEX_MARKER, "", *rows]) + "\n"
+
+
+def index_link(source, destination, title):
+    relative = posixpath.relpath(destination, posixpath.dirname(source) or ".")
+    return f"[{escape_markdown(title)}]({quote(relative)})"
+
+
+def render_indexes(config, documents):
     projects = config["projects"]
-    enabled = sorted(project for project, data in projects.items() if data["enabled"])
-    if not enabled:
-        lines.append("No hay proyectos habilitados.")
-    for project in enabled:
-        lines.extend([f"## {escape_markdown(projects[project]['name'])} (" + chr(96) + project + chr(96) + ")", ""])
-        entries = [
-            doc for doc in documents
-            if project in doc.metadata["projects"] and context_eligible(doc)
-            and all(projects[owner]["enabled"] for owner in doc.metadata["projects"])
-        ]
-        for doc in sorted(entries, key=lambda item: item.id):
-            data = doc.metadata
-            tags = ", ".join(escape_markdown(tag) for tag in data.get("tags", []))
-            suffix = f" · {tags}" if tags else ""
-            lines.append(
-                "- " + chr(96) + doc.id + chr(96) + f" · [{escape_markdown(data['title'])}]({quote(doc.path)})"
-                f" · {data['status']}/{data['verification']}{suffix}"
-            )
+    eligible = [
+        doc for doc in sorted(documents, key=lambda item: item.id)
+        if context_eligible(doc) and all(projects[owner]["enabled"] for owner in doc.metadata["projects"])
+    ]
+    indexes, root_rows = {}, []
+    for project, data in sorted(projects.items()):
+        entries = [doc for doc in eligible if project in doc.metadata["projects"]]
         if not entries:
-            lines.append("Sin documentos disponibles para la recuperación ordinaria.")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+            continue
+        project_index = f"projects/{project}/INDEX.md"
+        topics = [f"knowledge/{project}/{topic}/" for topic in data.get("index_topics", [])]
+        topics = sorted(
+            (topic for topic in topics if any(doc.path.startswith(topic) for doc in entries)),
+            key=lambda topic: (-topic.count("/"), topic),
+        )
+        groups = {path: [] for path in [project_index, *(topic + "INDEX.md" for topic in topics)]}
+        for doc in entries:
+            page = next((topic + "INDEX.md" for topic in topics if doc.path.startswith(topic)), project_index)
+            tags = ", ".join(escape_markdown(tag) for tag in doc.metadata.get("tags", []))
+            label = index_link(page, doc.path, doc.metadata["title"])
+            groups[page].append(f"- {chr(96)}{doc.id}{chr(96)} · {label}" + (f" · {tags}" if tags else ""))
+        for topic in topics:
+            page = topic + "INDEX.md"
+            title = topic.removesuffix("/").rsplit("/", 1)[-1]
+            indexes[page] = index_page(escape_markdown(title), groups[page])
+            parent = next((other + "INDEX.md" for other in topics if topic != other and topic.startswith(other)), project_index)
+            groups[parent].append(f"- {index_link(parent, page, title)}")
+        name = data["name"]
+        indexes[project_index] = index_page(escape_markdown(name), groups[project_index])
+        root_rows.append(f"- {index_link('INDEX.md', project_index, name)} · {chr(96)}{project}{chr(96)}")
+    indexes["INDEX.md"] = index_page("Índice de conocimiento", root_rows or ["No hay proyectos con documentos vigentes."])
+    return indexes
+
+
+def index_updates(files, expected):
+    changes = {path: text for path, text in expected.items() if files.get(path) != text}
+    for path in sorted(files):
+        if is_index(path) and path not in expected:
+            changes[path] = None
+    return changes
+
+
+def checked_index_updates(root, files, expected):
+    changes = index_updates(files, expected)
+    for path in changes:
+        require_shared_path(root, path)
+        original = files.get(path)
+        check_secrets(original or "")
+        if path != "INDEX.md" and original is not None and INDEX_MARKER not in original.splitlines():
+            raise KBError(f"{path}: conserva o mueve el contenido manual antes de regenerar los índices.")
+    return changes
 
 
 MARKDOWN_LINK = re.compile(
@@ -262,8 +302,10 @@ def validate_snapshot(files, errors=(), check_index=True):
             except KBError as error:
                 errors.append(f"{path}: {error}")
 
-    if check_index and files.get("INDEX.md") != render_index(config, documents):
-        errors.append("INDEX.md no coincide con los documentos. Regenera el índice y revisa qué archivos están en staging.")
+    if check_index:
+        for path, content in index_updates(files, render_indexes(config, documents)).items():
+            state = "huérfano" if content is None else ("obsoleto" if path in files else "faltante")
+            errors.append(f"{path}: índice {state}. Ejecuta 'index' y revisa qué archivos están en staging.")
     return errors
 
 

@@ -2,4 +2,4 @@
 
 <!-- Generado con scripts/knowledge.py index. -->
 
-No hay proyectos habilitados.
+No hay proyectos con documentos vigentes.

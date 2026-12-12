@@ -3,6 +3,7 @@
 
 import argparse
 import datetime as dt
+import json
 import os
 import re
 import sys
@@ -17,10 +18,12 @@ import pending
 from records import (
     KBError, PROJECT_ID, PROJECT_TYPES, ROOT, VERIFICATIONS, Document, check_secrets,
     context_eligible, dump_yaml, git, normalize_repository, parse_config, parse_document,
-    project_repositories, read_text, require_project, resolve_project, safe_path, valid_label, write_text, yaml,
+    is_document, is_index, project_repositories, read_text, read_yaml, render_document,
+    require_project, resolve_project, safe_path, valid_label, write_text, yaml,
 )
 from validate import (
-    SpanishParser, collect_documents, render_index, require_shared_path, run_validation, working_paths,
+    SpanishParser, checked_index_updates, collect_documents, index_updates, render_indexes,
+    require_shared_path, run_validation, take_snapshot, validate_snapshot, working_paths,
 )
 
 
@@ -41,6 +44,9 @@ def project_command(root, config, raw, args):
     identifier = args.project
     if not PROJECT_ID.fullmatch(identifier):
         raise KBError("El identificador de proyecto debe usar minúsculas, dígitos y guiones.")
+    if action == "delete":
+        delete_project(root, config, raw, identifier, args.approve)
+        return
     if action == "register":
         if identifier in projects:
             raise KBError("Ya existe un proyecto con ese identificador.")
@@ -81,6 +87,99 @@ def project_command(root, config, raw, args):
     print(f"Registro actualizado para {identifier}. Ejecuta 'index' para actualizar INDEX.md.")
 
 
+def delete_project(root, config, raw, project, approval):
+    require_project(config, project, enabled=False)
+    files, errors = take_snapshot(root)
+    documents, parsing_errors = collect_documents(files, config)
+    errors.extend(parsing_errors)
+    docs = {doc.path: doc for doc in documents}
+    changes = {}
+    for path, content in files.items():
+        owned = path.startswith((f"projects/{project}/", f"knowledge/{project}/"))
+        doc = docs.get(path)
+        if owned and not is_index(path):
+            if not doc or doc.metadata["projects"] != [project]:
+                errors.append(f"{path}: mueve el archivo compartido o adjunto antes de retirar el proyecto.")
+            else:
+                changes[path] = (content, None)
+        elif doc and project in doc.metadata["projects"]:
+            metadata = dict(doc.metadata)
+            metadata["projects"] = [owner for owner in metadata["projects"] if owner != project]
+            changes[path] = (content, render_document(metadata, doc.body))
+    for item, original in pending.candidates(root, config).values():
+        if item["project"] == project:
+            changes[pending.candidate_path(item["id"])] = (original, None)
+        elif item["target"] in changes:
+            errors.append(f"Revisa o descarta el candidato {item['id']} de otro proyecto antes de continuar.")
+
+    local_path = "config.local.yaml"
+    local_raw = read_text(root, local_path)
+    if local_raw is not None:
+        local = read_yaml(local_raw)
+        if not isinstance(local, dict) or not isinstance(local.get("paths", {}), dict):
+            raise KBError("config.local.yaml debe contener un mapa paths.")
+        if project in local.get("paths", {}):
+            del local["paths"][project]
+            changes[local_path] = (local_raw, dump_yaml(local))
+
+    new_config = {**config, "projects": {key: data for key, data in config["projects"].items() if key != project}}
+    new_raw = dump_yaml(new_config)
+    updated = files.copy()
+    for path, (_, content) in changes.items():
+        if path in updated:
+            if content is None:
+                del updated[path]
+            else:
+                updated[path] = content
+    updated["config.yaml"] = new_raw
+    if not errors:
+        documents, parsing_errors = collect_documents(updated, new_config)
+        errors.extend(parsing_errors)
+        for path, content in checked_index_updates(root, updated, render_indexes(new_config, documents)).items():
+            changes[path] = (updated.get(path), content)
+            if content is None:
+                del updated[path]
+            else:
+                updated[path] = content
+        errors.extend(validate_snapshot(updated))
+    changes["config.yaml"] = (raw, new_raw)
+
+    print(f"Retirada del proyecto {project}")
+    for path, (before, after) in changes.items():
+        action = "Retirar" if after is None else ("Crear" if before is None else "Actualizar")
+        print(f"- {action} {path}")
+    if errors:
+        raise KBError("Resuelve estos bloqueos antes de retirar el proyecto:\n" + "\n".join(errors))
+    payload = [(path, pending.fingerprint(before), pending.fingerprint(after))
+               for path, (before, after) in sorted(changes.items())]
+    fingerprint = pending.fingerprint(json.dumps([project, payload]))
+    print(f"Huella del borrado: {fingerprint}")
+    if approval is None:
+        print("Revisa el alcance y repite el comando con --approve y esta huella para aplicarlo.")
+        return
+    if approval != fingerprint:
+        raise KBError("La huella de borrado no coincide. Revisa de nuevo el alcance.")
+    if any(read_text(root, path) != before for path, (before, _) in changes.items()):
+        raise KBError("El alcance ha cambiado. Prepara otra vista previa.")
+    applied = []
+    try:
+        for path, (before, after) in changes.items():
+            write_text(root, path, after, before)
+            applied.append(path)
+    except (OSError, KBError):
+        restore_errors = []
+        for path in reversed(applied):
+            before, after = changes[path]
+            try:
+                write_text(root, path, before, after)
+            except (OSError, KBError):
+                restore_errors.append(path)
+        if restore_errors:
+            raise KBError("Revisa los archivos que no se pudieron restaurar: " + ", ".join(restore_errors)) from None
+        raise
+    print(f"Proyecto {project} retirado de KnowledgeBase.")
+
+
 def create_project_files(root, config, project):
     changes = {}
     for filename in PROJECT_TYPES:
@@ -108,7 +207,7 @@ def create_project_files(root, config, project):
 def repository_documents(root, config):
     files, errors = {}, []
     for path in working_paths(root, "projects/", "knowledge/"):
-        if path.lower().endswith(".md"):
+        if is_document(path):
             try:
                 content = read_text(root, path)
                 if content is not None:
@@ -127,15 +226,18 @@ def index_command(root, config, check):
     documents, errors = repository_documents(root, config)
     if errors:
         raise KBError("\n".join(errors))
-    expected = render_index(config, documents)
-    original = read_text(root, "INDEX.md")
-    if original == expected:
-        print("INDEX.md está actualizado.")
-    elif check:
-        raise KBError("INDEX.md está desactualizado. Ejecuta 'index' para regenerarlo.")
+    files = {}
+    for path in working_paths(root, "INDEX.md", "projects/", "knowledge/"):
+        if is_index(path) and (original := read_text(root, path)) is not None:
+            files[path] = original
+    expected = render_indexes(config, documents)
+    if check:
+        if changes := index_updates(files, expected):
+            raise KBError("Índices faltantes, obsoletos o huérfanos: " + ", ".join(changes))
     else:
-        write_text(root, "INDEX.md", expected, original)
-        print("INDEX.md regenerado.")
+        for path, content in checked_index_updates(root, files, expected).items():
+            write_text(root, path, content, files.get(path))
+    print("Índices actualizados.")
 
 
 def normalized(text):
@@ -152,7 +254,7 @@ def relevance(document, terms):
     return sum(scores) if all(scores) else 0
 
 
-def document_header(doc, limit=None):
+def document_header(doc, limit=None, terms=()):
     data = doc.metadata
     header = f"[{doc.id}] {data['title']}\n{doc.path} · {data['status']} · {data['verification']}"
     if "updated" in data:
@@ -161,16 +263,22 @@ def document_header(doc, limit=None):
         header += f" · {data['decision_status']}"
     if data.get("tags"):
         header += "\nEtiquetas: " + ", ".join(data["tags"])
-    if data.get("sources"):
-        evidence = "Fuentes: " + " | ".join(
-            f"{source['type']} · {source['reference']}" for source in data["sources"]
-        )
-        room = len(evidence) if limit is None else limit - len(header) - 1
-        if len(evidence) <= room:
-            header += "\n" + evidence
-        elif room > len("Fuentes: ") + 1:
-            header += "\n" + evidence[:room - 1].rstrip() + "…"
-    return header
+    sources = [f"{source['type']} · {source['reference']}" for source in data.get("sources", [])]
+    evidence = "Fuentes: " + " | ".join(sources) if sources else ""
+    full = header + ("\n" + evidence if evidence else "")
+    if limit is None or len(full) <= limit:
+        return full
+    label = f"[{doc.id}] {data['status']}/{data['verification']}"
+    if data.get("decision_status"):
+        label += f" · {data['decision_status']}"
+    if len(label) >= limit:
+        return label[:max(0, limit - 1)] + "…" if limit else ""
+    room = limit - len(label) - 1
+    if sources and room > len("Fuentes: ") + 1:
+        sources.sort(key=lambda source: -sum(term in normalized(source) for term in terms))
+        evidence = "Fuentes: " + " | ".join(sources)
+        label += "\n" + (evidence if len(evidence) <= room else evidence[:room - 1].rstrip() + "…")
+    return label
 
 
 def excerpt(body, terms, available):
@@ -194,35 +302,44 @@ def excerpt(body, terms, available):
     return body[:available].rstrip()
 
 
-def bounded_results(documents, max_documents, max_chars, terms):
+def bounded_results(documents, max_documents, max_chars, terms, errors=False, empty="Sin resultados disponibles."):
+    warning = "Se omitieron documentos con errores o IDs duplicados." if errors else ""
+    if warning and max_chars < len(warning) * 2:
+        warning = "⚠ Documentos omitidos." if max_chars >= 44 else "⚠"
     if not documents:
-        return "Sin resultados disponibles.\n"[:max_chars]
+        return ("\n".join(filter(None, (warning, empty))) + "\n")[:max_chars]
     full = [
         document_header(doc) + ("\n\n" + doc.body if doc.body else "")
         for doc in documents[:max_documents]
     ]
-    joined = "\n\n".join(full) + "\n"
+    joined = "\n\n".join([*full, *([warning] if warning else [])]) + "\n"
     if len(documents) <= max_documents and len(joined) <= max_chars:
         return joined
     notice = "… Se omitió contenido por los límites de recuperación."
     if max_chars < len(notice) * 2:
         notice = "…"
-    budget = max_chars - len(notice) - 1
+    footer = "\n".join(filter(None, (notice, warning)))
+    if len(footer) >= max_chars:
+        return (warning or notice)[:max_chars]
+    budget = max_chars - len(footer) - 1
     included = []
     for doc, block in zip(documents, full):
         if len(block) + 2 <= budget:
             included.append(block)
             budget -= len(block) + 2
         elif not included:
-            header = document_header(doc, limit=budget - 2)
-            if len(header) + 2 <= budget:
-                room = budget - len(header) - 4
+            available = budget - 2
+            if available >= 8:
+                reserve = min(len(doc.body), max(1, available // 3))
+                header_limit = available - reserve - (2 if reserve else 0)
+                header = document_header(doc, limit=header_limit, terms=terms)
+                room = available - len(header) - 2
                 snippet = excerpt(doc.body, terms, room) if room > 0 and doc.body else ""
                 included.append(header + ("\n\n" + snippet if snippet else ""))
                 break
         else:
             break
-    return "\n\n".join([*included, notice]) + ("\n" if max_chars > len(notice) else "")
+    return "\n\n".join([*included, footer]) + "\n"
 
 
 def retrieve(root, config, args):
@@ -248,7 +365,7 @@ def retrieve(root, config, args):
     projects = config["projects"]
     include_pending = options["include_pending"]
     include_unverified = options["include_unverified"]
-    documents, _ = repository_documents(root, config)
+    documents, errors = repository_documents(root, config)
     selected = [
         doc for doc in documents if context_eligible(doc, include_unverified, include_inactive)
         and all(projects[owner]["enabled"] for owner in doc.metadata["projects"])
@@ -267,7 +384,10 @@ def retrieve(root, config, args):
     if args.command == "show":
         selected = [doc for doc in selected if doc.id == args.document]
         if not selected:
-            raise KBError("El documento no está disponible en el ámbito de recuperación.")
+            message = bounded_results([], 0, options["max_chars"], (), bool(errors),
+                                      "El documento no está disponible en el ámbito de recuperación.")
+            print(message, end="", file=sys.stderr)
+            return 1
         if project is None and len(selected[0].metadata["projects"]) != 1:
             raise KBError("El documento se comparte entre varios proyectos. Indica --project.")
 
@@ -283,7 +403,8 @@ def retrieve(root, config, args):
         doc.metadata["verification"] != "confirmed", lifecycle[doc.metadata["status"]],
         -scores.get(doc.id, 0), kinds.index(doc.metadata["type"]), doc.id,
     ))
-    print(bounded_results(selected, options["max_documents"], options["max_chars"], terms), end="")
+    print(bounded_results(selected, options["max_documents"], options["max_chars"], terms, bool(errors)), end="")
+    return 0
 
 
 def doctor(root):
@@ -323,6 +444,9 @@ def build_parser():
     add_repo = project.add_parser("add-repo", help="asocia repositorios a un proyecto registrado")
     add_repo.add_argument("project", metavar="PROJECT_ID")
     add_repo.add_argument("--repo", action="append", required=True, metavar="REPOSITORY", help="remoto Git asociado, opción repetible")
+    delete = project.add_parser("delete", help="revisa o aplica la retirada de un proyecto")
+    delete.add_argument("project", metavar="PROJECT_ID")
+    delete.add_argument("--approve", metavar="HASH", help="autoriza la huella de la retirada revisada")
     for action, description in {
         "show": "consulta un proyecto", "enable": "habilita un proyecto",
         "disable": "deshabilita un proyecto", "new": "crea las fichas iniciales disponibles",
@@ -360,10 +484,11 @@ def build_parser():
     content = add.add_mutually_exclusive_group(required=True)
     content.add_argument("--text", metavar="MARKDOWN", help="contenido técnico propuesto")
     content.add_argument("--stdin", action="store_true", help="lee la propuesta Markdown desde la entrada estándar")
+    content.add_argument("--promote", action="store_true", help="propone confirmar y activar un borrador tras revisar su evidencia completa")
     add.add_argument("--source", required=True, metavar="REFERENCE", help="referencia de apoyo")
     add.add_argument("--source-type", default="repository", metavar="TYPE", help="tipo de fuente, repository por defecto")
     add.add_argument("--reason", required=True, metavar="REASON", help="motivo para conservar la propuesta")
-    add.add_argument("--verification", choices=VERIFICATIONS, default="unverified", help="estado de verificación")
+    add.add_argument("--verification", choices=VERIFICATIONS, help="estado de verificación de una aportación")
     add.add_argument("--replace", action="store_true", help="actualiza el candidato con el mismo identificador")
     for action, description in {
         "list": "lista los candidatos", "review": "muestra los candidatos completos",
@@ -397,7 +522,7 @@ def main(root=ROOT, argv=None):
         if args.command == "project":
             project_command(root, config, raw, args)
         elif args.command in ("search", "context", "show"):
-            retrieve(root, config, args)
+            return retrieve(root, config, args)
         elif args.command == "index":
             index_command(root, config, args.check)
         elif args.command == "doctor":

@@ -1,6 +1,6 @@
 # Obsidian
 
-En el selector de Vaults de Obsidian, elige abrir una carpeta como Vault y selecciona la raíz de KnowledgeBase. Utiliza [INDEX.md](../INDEX.md) para navegar, `projects/` y `templates/` para las fichas y `knowledge/PROJECT_ID/` para las notas de cada proyecto.
+En el selector de Vaults de Obsidian, abre la raíz de KnowledgeBase. Descubre proyectos desde [INDEX.md](../INDEX.md) o abre directamente `projects/PROJECT_ID/INDEX.md`. Las fichas viven en `projects/` y las notas en `knowledge/PROJECT_ID/`.
 
 Escribe enlaces Markdown relativos y conserva el front matter YAML. Usa etiquetas breves en la lista `tags` y rutas estables. Las preferencias de Obsidian quedan en `.obsidian/` y Git las ignora. Puedes usar el Vault con las funciones estándar de Obsidian.
 

@@ -13,7 +13,7 @@ from records import (
     document_type, dump_yaml, git, parse_document, read_text, read_yaml, render_document,
     require_project, safe_path, valid_date, valid_label, valid_string, write_text,
 )
-from validate import FENCE, collect_documents, render_index, require_shared_path, take_snapshot, validate_snapshot
+from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
 
 
 ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*)$")
@@ -68,9 +68,11 @@ def parse_candidate(path, raw, config):
     if project != owner and (kind != "knowledge" or item.get("base") is None):
         raise KBError("El candidato apunta a la carpeta de otro proyecto.")
     source = item.get("source")
+    promotion = item.get("promotion", False)
     if (
         not isinstance(source, dict) or not valid_label(source.get("type"))
-        or not valid_label(source.get("reference")) or not valid_string(item.get("proposal"))
+        or not valid_label(source.get("reference")) or type(promotion) is not bool
+        or (item.get("proposal") != "" if promotion else not valid_string(item.get("proposal")))
         or not valid_label(item.get("reason")) or not valid_date(item.get("date"))
         or item.get("verification") not in VERIFICATIONS
         or ("title" in item and not valid_label(item["title"]))
@@ -81,6 +83,8 @@ def parse_candidate(path, raw, config):
     base = item.get("base")
     if "base" not in item or (base is not None and (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{64}", base))):
         raise KBError("Falta la huella de la versión de origen del candidato.")
+    if promotion and (base is None or item["verification"] != "confirmed" or kind == "adr" or "section" in item):
+        raise KBError("La promoción requiere evidencia verificada de una ficha o nota existente.")
     if "section" in item:
         section = item["section"]
         heading = ATX_HEADING.fullmatch(section) if valid_label(section) else None
@@ -137,12 +141,28 @@ def add_candidate(root, config, args):
             raise KBError("El candidato apunta a la carpeta de otro proyecto.")
         if kind in PROJECT_TYPES.values() or not args.title:
             raise KBError("Para un documento nuevo usa --title, o crea la ficha del proyecto con project new.")
-    proposal = (args.text if args.text is not None else sys.stdin.read()).replace("\r\n", "\n").strip()
+    if args.promote:
+        if args.text is not None or args.stdin or args.section is not None or args.title is not None:
+            raise KBError("Una promoción revisa el documento completo y se prepara sin texto, título ni sección.")
+        if args.verification not in (None, "confirmed"):
+            raise KBError("Una promoción requiere el estado de verificación confirmed.")
+        if doc is None or doc.metadata["status"] != "draft":
+            raise KBError("Solo se pueden promover borradores existentes.")
+        if not any(line.strip() and not line.lstrip().startswith(("#", "<!--")) for line in doc.body.splitlines()):
+            raise KBError("La promoción requiere un borrador con contenido revisable.")
+        proposal = ""
+    else:
+        if args.text is None and not args.stdin:
+            raise KBError("Indica --text o --stdin para preparar una aportación.")
+        proposal = (args.text if args.text is not None else sys.stdin.read()).replace("\r\n", "\n").strip()
     item = {
         "id": args.id, "project": args.project, "target": args.target, "proposal": proposal,
         "source": {"type": args.source_type, "reference": args.source}, "reason": args.reason,
-        "date": dt.date.today().isoformat(), "verification": args.verification, "base": fingerprint(base),
+        "date": dt.date.today().isoformat(), "verification": args.verification or "unverified", "base": fingerprint(base),
     }
+    if args.promote:
+        item["promotion"] = True
+        item["verification"] = "confirmed"
     if args.title is not None:
         item["title"] = args.title
     if args.section is not None:
@@ -156,7 +176,7 @@ def add_candidate(root, config, args):
     if current and current[0]["project"] != args.project:
         raise KBError("El identificador ya pertenece a otro proyecto.")
     for previous, _ in existing.values():
-        if all(previous.get(key) == item.get(key) for key in ("project", "target", "proposal", "section")):
+        if all(previous.get(key) == item.get(key) for key in ("project", "target", "proposal", "section", "promotion")):
             if previous["id"] != args.id or not args.replace:
                 print(f"Ya existe un candidato con esa propuesta ({previous['id']}).")
                 return
@@ -190,6 +210,8 @@ def review_candidates(root, config, args):
             source = item["source"]
             if "section" in item:
                 print(f"  Sección que se va a sustituir · {item['section']}")
+            if item.get("promotion"):
+                print("  Promoción a activo y confirmado · Revisa la evidencia de todo el documento.")
             print(f"  Fuente: {source['type']} · {source['reference']}\n  Motivo: {item['reason']}\n")
             print(item["proposal"], end="\n\n")
 
@@ -198,10 +220,12 @@ def review_candidates(root, config, args):
 class Change:
     path: str
     before: str | None
-    after: str
+    after: str | None
 
 
 def proposal_present(item, doc):
+    if item.get("promotion"):
+        return doc.metadata["status"] == "active" and doc.metadata["verification"] == "confirmed"
     proposal = item["proposal"].strip()
     if "section" in item:
         lines = doc.body.splitlines()
@@ -210,11 +234,15 @@ def proposal_present(item, doc):
     return f"\n\n{proposal}\n\n" in f"\n\n{doc.body}\n\n"
 
 
+def proposal_applied(item, doc):
+    return proposal_present(item, doc) and item["source"] in doc.metadata.get("sources", [])
+
+
 def prepare_change(item, before, config):
     path = item["target"]
     doc = target_document(path, before, config, item["project"])
     proposal = item["proposal"].strip()
-    if doc and proposal_present(item, doc):
+    if doc and proposal_applied(item, doc):
         return None
     if fingerprint(before) != item["base"]:
         raise KBError("El documento objetivo ha cambiado desde que se preparó el candidato.")
@@ -230,7 +258,14 @@ def prepare_change(item, before, config):
             raise KBError("La aportación y el documento discrepan en su estado de verificación.")
         data["sources"] = list(data.get("sources", []))
         data["updated"] = max(str(data["updated"]), str(item["date"]))
-        if "section" in item:
+        if item.get("promotion"):
+            if data["status"] != "draft":
+                raise KBError("Solo se pueden promover borradores existentes.")
+            data.update(status="active", verification="confirmed")
+            body = doc.body
+        elif proposal_present(item, doc):
+            body = doc.body
+        elif "section" in item:
             lines = doc.body.splitlines()
             start, end = section_span(lines, item["section"])
             body = "\n\n".join(part for part in ("\n".join(lines[:start]), proposal, "\n".join(lines[end:])) if part)
@@ -278,18 +313,17 @@ def consolidation_plan(root, config, selected):
         updated = {**files, **{change.path: change.after for change in changes}}
         documents, document_errors = collect_documents(updated, config)
         errors.extend(document_errors)
-        index = render_index(config, documents)
-        if index != files.get("INDEX.md"):
-            try:
-                check_secrets(files.get("INDEX.md") or "")
-                require_shared_path(root, "INDEX.md")
-            except KBError as error:
-                errors.append(f"INDEX.md: {error}")
-            else:
-                changes.append(Change("INDEX.md", files.get("INDEX.md"), index))
-                updated["INDEX.md"] = index
         if not errors:
-            errors.extend(validate_snapshot(updated))
+            try:
+                for path, content in checked_index_updates(root, updated, render_indexes(config, documents)).items():
+                    changes.append(Change(path, updated.get(path), content))
+                    if content is None:
+                        del updated[path]
+                    else:
+                        updated[path] = content
+                errors.extend(validate_snapshot(updated))
+            except KBError as error:
+                errors.append(str(error))
     return changes, errors, messages
 
 
@@ -308,8 +342,9 @@ def consolidate(root, config, config_raw, args):
     for change in changes:
         print("".join(difflib.unified_diff(
             (change.before or "").splitlines(keepends=True),
-            change.after.splitlines(keepends=True),
-            fromfile=change.path if change.before is not None else "(nuevo)", tofile=change.path,
+            (change.after or "").splitlines(keepends=True),
+            fromfile=change.path if change.before is not None else "(nuevo)",
+            tofile=change.path if change.after is not None else "(retirado)",
         )), end="")
     payload = json.dumps([
         fingerprint(config_raw), [fingerprint(raw) for _, raw in selected],
@@ -358,7 +393,7 @@ def remove_candidates(root, config, args):
             path = item["target"]
             blob = git(root, "cat-file", "blob", f"{commit}:{path}", check=False)
             doc = None if blob.returncode else target_document(path, blob.stdout.decode("utf-8"), config, item["project"])
-            if not doc or not proposal_present(item, doc) or item["source"] not in doc.metadata.get("sources", []):
+            if not doc or not proposal_applied(item, doc):
                 raise KBError(f"La referencia {args.ref} no acredita la publicación de {item['id']}.")
     if not args.confirm:
         print("Revisa la selección y usa --confirm para retirar esos candidatos.")
