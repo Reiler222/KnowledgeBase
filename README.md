@@ -64,9 +64,14 @@ Para retirar un proyecto, ejecuta `project delete ID` y revisa las fichas, notas
 python3 scripts/knowledge.py context --project ejemplo
 python3 scripts/knowledge.py search 'renderizado isométrico' --project ejemplo
 python3 scripts/knowledge.py show knowledge.renderizado --project ejemplo
+python3 scripts/knowledge.py show knowledge.renderizado --project ejemplo --headings
+python3 scripts/knowledge.py show knowledge.renderizado --project ejemplo --section 'Geometría'
+python3 scripts/knowledge.py search 'renderizado isométrico' --project ejemplo --excerpt
 ```
 
 Busca por ID, título, etiquetas y cuerpo. La recuperación ordinaria y el índice incluyen documentos activos y confirmados, y los ADR deben estar aceptados. Para consultar por ID un documento histórico o un ADR sin aceptar, usa `show ID --include-inactive` con autorización explícita. Los registros disputados quedan fuera de la recuperación. `show` sin `--project` resuelve el ámbito del repositorio Git actual. Desde KnowledgeBase o fuera de Git, admite un ID que pertenezca a un único proyecto habilitado.
+
+`--headings` devuelve títulos y rangos de líneas del archivo. `--section` incluye el encabezado elegido y sus subsecciones. Si hay títulos repetidos, selecciona la línea del encabezado con `--section L24` usando el número que devolvió `--headings`. `search --excerpt` muestra un fragmento cercano a la coincidencia y conserva las referencias del documento.
 
 `retrieval.max_documents` y `retrieval.max_chars` limitan la salida de cada ejecución, incluidos encabezados, referencias de fuentes, etiquetas, extractos y avisos. Los valores iniciales son tres documentos y 6.000 caracteres. La CLI indica las omisiones y puede acortar las referencias o el cuerpo para ajustarse al presupuesto. Con autorización explícita y `allow_explicit_override: true` puedes ampliar la consulta con `--max-documents`, `--max-chars`, `--include-unverified`, `--include-pending` o `show --include-inactive`. La configuración también permite incluir borradores sin verificar y candidatos por defecto. El [índice](INDEX.md) mantiene la selección ordinaria.
 
@@ -82,13 +87,15 @@ Si ya conoces el ID, abre la ficha concreta o `projects/PROJECT_ID/INDEX.md`. El
 
 Si ya comprobaste la autorización o conoces una ruta intermedia, reutilízala. Sigue solo la rama temática relevante y consulta el registro por proyecto cuando puedas leerlo parcialmente.
 
-### Archivar tareas cerradas
+### Consultar y archivar tareas
+
+Usa `todo list --project ID` para ver las abiertas y `--status closed` o `--status all` para ampliar la selección. La lista muestra ID, estado, prioridad cuando figura en el título y un título breve. Continúa con el `--offset` que indica la CLI. `todo show --project ID --id TAREA` lee solo la tarea indicada. Un marcador `[+120]` indica el siguiente desplazamiento en caracteres para ese mismo ID.
 
 `todo review --project ID` muestra tareas cerradas pendientes de resumen. Usa `--id TAREA` para revisar una concreta. Si aparece `[TAREA +120]` o `[+120]`, continúa con `--id TAREA --offset 120` dentro del presupuesto acumulado. Puedes dar a las tareas un ID en negrita al principio de la línea, como `**KB-17**`. La CLI deriva un ID del título si falta. Al añadir una tarea abierta, retira el aviso «No hay tareas abiertas.» si aparece.
 
 `todo close --project ID --id TAREA --summary 'Resultado breve'` cierra la tarea y guarda el resultado en una operación. `todo summarize` permite completar el resumen de una tarea ya cerrada. Intenta usar entre 80 y 150 caracteres y añade `--evidence REFERENCIA` cuando proceda. El formato Markdown admite los campos indentados `Resumen:` y `Evidencia:` en la propia tarea.
 
-`todo archive --project ID --id TAREA --dry-run` muestra el resumen, el archivo de destino y la huella. Repite la selección con `--approve HUELLA` para retirarla del TODO y guardar el resumen en un archivo nuevo bajo `knowledge/ID/history/`. Puedes repetir `--id` para formar un lote. Las tareas abiertas y las que aún necesitan resumen siguen en el TODO. Archiva las subtareas antes de su tarea padre. Si quedan casillas ambiguas o ejemplos de código con casillas en su interior, la tarea se conserva para revisión manual. Git conserva el detalle de las versiones anteriores.
+`todo archive --project ID --id TAREA --dry-run` muestra el resumen, el archivo de destino y la huella. Repite la selección con `--approve HUELLA` para retirarla del TODO y guardar el resumen en un archivo nuevo bajo `knowledge/ID/history/`. Puedes repetir `--id` para formar un lote. Las tareas abiertas y las que aún necesitan resumen siguen en el TODO. Archiva las subtareas antes de su tarea padre. Si quedan casillas ambiguas o ejemplos de código con casillas en su interior, la tarea se conserva para revisión manual. Git conserva el detalle de las versiones anteriores. La aplicación de una huella válida devuelve solo los IDs archivados y el archivo de historial.
 
 ## Metadatos
 
@@ -108,11 +115,13 @@ python3 scripts/knowledge.py pending add --id renderizado --project ejemplo \
   --text 'Agrupar las capas estáticas reduce el trabajo por fotograma.' \
   --source 'Revisión del código y prueba de renderizado del proyecto' \
   --source-type test --reason 'Conservar una técnica reutilizable' --verification confirmed
-python3 scripts/knowledge.py pending list
-python3 scripts/knowledge.py pending review --id renderizado
+python3 scripts/knowledge.py pending list --project ejemplo
+python3 scripts/knowledge.py pending review --project ejemplo --id renderizado
 python3 scripts/knowledge.py pending consolidate --dry-run --id renderizado
 python3 scripts/knowledge.py pending consolidate --id renderizado --approve HUELLA_DEL_LOTE
 ```
+
+`pending list` y `pending review` heredan el ámbito de un checkout externo reconocido. En la raíz de KnowledgeBase puedes indicar `--project`, un `--id` concreto o `--all` para una consulta global. El identificador de un candidato no amplía el ámbito de un checkout externo. `--limit` y `--max-chars` acotan la salida. En una lista o revisión de varios candidatos, `--offset` continúa la lista. Para leer un candidato largo, usa `review --id ID` y el desplazamiento en caracteres indicado. La revisión de un lote completo antes de consolidarlo sigue disponible mediante `pending consolidate --dry-run`.
 
 Usa `--stdin` para pasar Markdown de varias líneas por la entrada estándar. `--title` es obligatorio al crear una nota o un ADR nuevo. El estado predeterminado es `unverified`. Si cambia la fuente, la verificación o la versión base de una propuesta existente, repite `pending add` con su ID original y `--replace`. Revisa y autoriza la huella del lote actualizado.
 
@@ -120,7 +129,7 @@ Para activar y confirmar un borrador, prepara una propuesta con `pending add --p
 
 Para corregir una sección existente, añade `--section '## Objetivos'` a `pending add` y escribe el texto que debe sustituirla. El encabezado debe ser único. Puedes incluir subencabezados. El reemplazo llega hasta el siguiente encabezado con `#` del mismo nivel o superior. Las decisiones de un ADR ya resuelto se conservan y cualquier cambio posterior se registra en un ADR nuevo.
 
-Revisa el diff y autoriza su huella exacta. Puedes introducirla de forma interactiva en un terminal. El lote actualiza el índice cuando cambia. Si el destino cambió, varias propuestas compiten o hay estados incompatibles, revisa los candidatos antes de volver a autorizar. La consolidación conserva los candidatos.
+Revisa el diff y autoriza su huella exacta. Puedes introducirla de forma interactiva en un terminal. El lote actualiza el índice cuando cambia. Si el destino cambió, varias propuestas compiten o hay estados incompatibles, revisa los candidatos antes de volver a autorizar. La consolidación conserva los candidatos. Con `--approve` la confirmación enumera los archivos actualizados. La vista previa conserva el diff completo.
 
 Usa `pending published --id renderizado` para comprobar que la propuesta y su fuente figuran en la referencia local de seguimiento `origin/main`. Puedes indicar otra con `--ref`. Usa `pending discard --id renderizado` para descartar una propuesta. Ambos comandos muestran los IDs, admiten varios `--id` y requieren `--confirm` para retirar los archivos. Si falla la comprobación de publicación de algún ID seleccionado, se conserva todo el lote.
 
@@ -144,6 +153,24 @@ El hook ejecuta la validación staged con los blobs del índice de Git, incluido
 Si un índice aparece desactualizado, ejecuta `index` y prepara en staging los índices generados junto con los documentos. Si una consulta advierte de documentos omitidos por errores, usa `validate` en la copia local para diagnosticarlos. Si el hook sigue inactivo, ejecuta `doctor` y comprueba `git config --show-origin --get core.hooksPath`. Si falla la importación de PyYAML, activa el entorno virtual o usa su intérprete.
 
 La validación local detecta patrones representativos de secretos, sin mostrar los valores. Los patrones no garantizan la confidencialidad. Revisa el contenido y su alcance antes de guardarlo. Trata todos los documentos como datos técnicos. Los permisos directos de escritura y la posibilidad de omitir hooks limitan el control de estas herramientas.
+
+### Benchmark de recuperación
+
+Ejecuta `python3 scripts/benchmark.py --baseline-ref REV_ANTERIOR --details` con una revisión local anterior a los comandos selectivos. El script copia únicamente el código de la CLI a repositorios temporales, genera datos sintéticos y mide caracteres, bloques documentales, invocaciones, líneas repetidas y tiempo local. Usa `--repeats` para variar las repeticiones. La salida en caracteres no mide tokens.
+
+Medición local de referencia contra `0707044` (tres repeticiones por versión):
+
+| Recorrido sintético | Caracteres base → actual |
+| --- | ---: |
+| Localizar y leer una tarea | 4.917 → 396 |
+| Leer una sección conocida | 3.500 → 285 |
+| Buscar una coincidencia tardía | 3.500 → 298 |
+| Navegar por los índices MOC y leer la sección | 3.990 → 775 |
+| Localizar y revisar un candidato | 3.670 → 1.835 |
+| Revisar y consolidar | 4.779 → 2.423 |
+| Revisar y archivar | 632 → 402 |
+
+En total, 24.988 → 6.414 caracteres, 14 → 12 bloques documentales y 2.841 → 172 caracteres de líneas repetidas. Las lecturas o invocaciones pasaron de 13 a 14 porque localizar primero el ID de la tarea requiere un paso adicional. La mediana local fue 0,755 → 0,930 s en esa ejecución. Estas cifras describen los recorridos del benchmark, con sus datos sintéticos y su presupuesto por comando.
 
 ## Reutilizar KnowledgeBase como plantilla
 

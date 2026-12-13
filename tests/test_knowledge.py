@@ -101,6 +101,109 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("index")
         self.git("add", "--all")
 
+    def test_selective_todo_includes_status_and_pages_without_reading_other_tasks(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        path.write_text(path.read_text() + (
+            "\n## Actual\n\n- [ ] **KB-21 — Alta: Reducir salidas.** Detalle largo.\n"
+            "  Un párrafo que solo pertenece a la primera tarea.\n"
+            "  - [ ] **HIJA** Detalle independiente de la subtarea.\n"
+            "- [x] **KB-22** Consultar tareas.\n"
+            "- [ ] **KB-23** " + "Texto extenso " * 30 + "\n"
+            "\n```md\n- [ ] **FALSA** Ejemplo de código.\n```\n"
+        ))
+        command = ("todo", "list", "--project", "demo", "--limit", "1")
+        first = self.cli(*command).stdout
+        self.assertIn("KB-21 · abierta · alta · Reducir salidas", first)
+        self.assertNotIn("Detalle largo", first)
+        self.assertNotIn("HIJA", first)
+        self.assertIn("--offset 1", first)
+        self.assertIn("HIJA · abierta", self.cli(*command, "--offset", "1").stdout)
+        closed = self.cli("todo", "list", "--project", "demo", "--status", "closed").stdout
+        self.assertIn("KB-22 · cerrada", closed)
+        self.assertNotIn("KB-21", closed)
+        self.assertNotIn("FALSA", self.cli("todo", "list", "--project", "demo", "--status", "all").stdout)
+        show = ("todo", "show", "--project", "demo", "--id", "KB-21")
+        detail = self.cli(*show).stdout
+        self.assertIn("Un párrafo", detail)
+        self.assertNotIn("HIJA", detail)
+        self.assertNotIn("KB-22", detail)
+        page = self.cli(*show, "--max-chars", "60").stdout
+        offset = re.search(r"\[\+(\d+)\]", page)[1]
+        continuation = self.cli(*show, "--offset", offset).stdout
+        self.assertEqual(page.split("\n[+")[0] + continuation, detail)
+        self.assertEqual(len(self.cli(*command, "--max-chars", "1").stdout), 1)
+        self.cli("todo", "list", "--project", "missing", ok=False)
+        self.cli(*show, "--offset", "99999", ok=False)
+
+    def test_section_retrieval_exact_ranges_code_ambiguity_and_excerpts(self):
+        self.register()
+        body = (
+            "# Resumen\n\nTexto general.\n\n```md\n## Oculto\n```\n\n"
+            "## Detalle\n\nPrimera sección.\n\n### Subtema\n\nSubsección útil.\n\n"
+            "## Detalle\n\nSegunda sección.\n\n## Búsqueda\n\n"
+            + "contexto habitual " * 220 + "marca tardía extraordinaria " + "contexto final " * 15
+        )
+        path = self.document(body=body)
+        cmd = ("show", "knowledge.notas", "--project", "demo")
+        headings = self.cli(*cmd, "--headings").stdout
+        self.assertIn("Fuentes:", headings)
+        self.assertIn("knowledge/demo/notas.md", headings)
+        self.assertNotIn("Oculto", headings)
+        self.assertNotIn("Primera sección", headings)
+        ranges = re.findall(r"L(\d+)–L(\d+) · ## Detalle", headings)
+        self.assertEqual(len(ranges), 2)
+        raw_lines = path.read_text().splitlines()
+        self.assertEqual(raw_lines[int(ranges[0][0]) - 1], "## Detalle")
+        self.assertEqual(raw_lines[int(ranges[0][1]) - 1], "Subsección útil.")
+        self.assertIn("ambiguo", self.cli(*cmd, "--section", "Detalle", ok=False).stderr)
+        selected = self.cli(*cmd, "--section", "L" + ranges[0][0]).stdout
+        self.assertIn("Subsección útil", selected)
+        self.assertNotIn("Segunda sección", selected)
+        self.assertIn("Fuentes:", selected)
+        self.cli(*cmd, "--section", "Oculto", ok=False)
+        self.assertIn("…", self.cli(*cmd, "--section", "Búsqueda", "--max-chars", "75").stdout)
+        excerpt = self.cli("search", "marca tardía", "--project", "demo", "--excerpt").stdout
+        self.assertIn("marca tardía extraordinaria", excerpt)
+        self.assertIn("knowledge/demo/notas.md", excerpt)
+        self.assertLess(len(excerpt), 700)
+        self.cli("show", "knowledge.notas", "--project", "otro", "--headings", ok=False)
+        self.assertIn("…", self.cli(*cmd, "--headings", "--max-chars", "12").stdout)
+
+    def test_pending_scope_ambiguity_and_pagination(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        self.add(proposal="La primera propuesta " * 40)
+        self.add(candidate="segunda", target="knowledge/demo/segunda.md", proposal="Otra del mismo proyecto.")
+        self.cli("pending", "add", "--id", "ajeno", "--project", "otro", "--target", "knowledge/otro/nota.md",
+                 "--title", "Nota", "--text", "Contenido del otro proyecto.", "--source", "Prueba", "--reason", "Prueba")
+        ambiguous = self.cli("pending", "list", ok=False)
+        self.assertIn("varios proyectos", ambiguous.stderr)
+        self.assertNotIn("ajeno", ambiguous.stdout + ambiguous.stderr)
+        cmd = ("pending", "list", "--project", "demo", "--limit", "1")
+        first = self.cli(*cmd).stdout
+        self.assertIn("camara", first)
+        self.assertIn("--offset 1", first)
+        self.assertNotIn("ajeno", first)
+        self.assertIn("segunda", self.cli(*cmd, "--offset", "1").stdout)
+        self.assertIn("ajeno", self.cli("pending", "list", "--all").stdout)
+        self.cli("pending", "review", "--project", "demo", "--id", "ajeno", ok=False)
+        show = ("pending", "review", "--project", "demo", "--id", "camara")
+        page = self.cli(*show, "--max-chars", "140").stdout
+        offset = re.search(r"\[\+(\d+)\]", page)[1]
+        self.assertEqual(page.split("\n[+")[0] + self.cli(*show, "--offset", offset).stdout, self.cli(*show).stdout)
+        checkout = self.temp / "externo"
+        checkout.mkdir()
+        self.git("init", "-q", cwd=checkout)
+        self.git("remote", "add", "origin", "https://github.com/example-user/demo.git", cwd=checkout)
+        implicit = self.cli("pending", "list", cwd=checkout).stdout
+        self.assertIn("camara", implicit)
+        self.assertNotIn("ajeno", implicit)
+        self.cli("project", "disable", "otro")
+        self.assertNotIn("ajeno", self.cli("pending", "review", "--all").stdout)
+        self.cli("pending", "list", "--project", "otro", ok=False)
+
     def test_normalize_remote(self):
         for remote in (
             "Example-User/Demo", "git@github.com:Example-User/Demo.git",
@@ -663,7 +766,8 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertFalse(archive.exists())
         self.assertEqual(path.read_text(), before)
         path.write_text(before + "\nCambio posterior.\n")
-        self.cli(*command, "--approve", digest, ok=False)
+        rejected = self.cli(*command, "--approve", digest, ok=False)
+        self.assertEqual(rejected.stdout, "")
         self.assertFalse(archive.exists())
         path.write_text(before)
         archive.parent.mkdir(parents=True)
@@ -671,7 +775,11 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli(*command, "--approve", digest, ok=False)
         self.assertEqual(archive.read_text(), "Archivo preexistente.")
         archive.unlink()
-        self.cli(*command, "--approve", digest)
+        applied = self.cli(*command, "--approve", digest).stdout
+        self.assertIn("KB-17", applied)
+        self.assertIn(archive.name, applied)
+        self.assertNotIn(summary, applied)
+        self.assertNotIn("Huella del archivado", applied)
         self.assertIn("status: archived", archive.read_text())
         self.assertIn("Prueba de integración", archive.read_text())
         self.assertNotIn("Detalle de la tarea multilínea", archive.read_text())
@@ -759,10 +867,14 @@ class KnowledgeBaseTests(unittest.TestCase):
         approval, diff = self.approval()
         self.assertIn("knowledge/demo/camara.md", diff)
         self.assertIn("INDEX.md", diff)
-        self.cli("pending", "consolidate", "--approve", "huella-inválida", ok=False)
+        rejected = self.cli("pending", "consolidate", "--approve", "huella-inválida", ok=False)
+        self.assertEqual(rejected.stdout, "")
         after = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
         self.assertEqual(after, before)
-        self.cli("pending", "consolidate", "--approve", approval)
+        applied = self.cli("pending", "consolidate", "--approve", approval).stdout
+        self.assertIn("knowledge/demo/camara.md", applied)
+        self.assertNotIn("Renderizar desde", applied)
+        self.assertNotIn("Huella del lote", applied)
         self.assertIn("cámara fija", self.cli("show", "knowledge.demo-camara").stdout)
         self.cli("validate")
         self.assertTrue((self.repo / ".pending/camara.yaml").exists())

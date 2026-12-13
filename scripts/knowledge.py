@@ -9,6 +9,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from string import Template
 
@@ -18,7 +19,7 @@ import pending
 from todo import todo_command
 from records import (
     KBError, PROJECT_ID, PROJECT_TYPES, ROOT, VERIFICATIONS, Document, check_secrets,
-    context_eligible, dump_yaml, git, normalize_repository, parse_config, parse_document,
+    context_eligible, current_project, dump_yaml, git, normalize_repository, parse_config, parse_document,
     is_document, is_index, project_repositories, read_text, read_yaml, render_document,
     require_project, resolve_project, safe_path, valid_label, write_text, yaml,
 )
@@ -343,6 +344,67 @@ def bounded_results(documents, max_documents, max_chars, terms, errors=False, em
     return "\n\n".join([*included, footer]) + "\n"
 
 
+def heading_label(heading):
+    return heading.split(" ", 1)[1]
+
+
+def select_section(doc, section=None):
+    lines = doc.body.splitlines()
+    headings = list(pending.markdown_headings(lines))
+    if section is None:
+        if not headings:
+            return replace(doc, body="El documento no tiene encabezados Markdown.")
+        rows = ["Encabezados y líneas del archivo:"]
+        for start, depth, title in headings:
+            end = next((index for index, level, _ in headings if index > start and level <= depth), len(lines))
+            while end > start + 1 and not lines[end - 1].strip():
+                end -= 1
+            first, last = doc.body_line + start, doc.body_line + end - 1
+            rows.append(f"L{first}–L{last} · {title}")
+        return replace(doc, body="\n".join(rows))
+    key = section.strip()
+    if not key:
+        raise KBError("Indica un encabezado para --section.")
+    line_selector = re.fullmatch(r"L([1-9][0-9]*)", key)
+    if line_selector:
+        wanted = int(line_selector[1])
+        matches = [(index, depth, title) for index, depth, title in headings if doc.body_line + index == wanted]
+    else:
+        matches = [(index, depth, title) for index, depth, title in headings
+                   if normalized(key) == normalized(title if key.startswith("#") else heading_label(title))]
+    if not matches:
+        raise KBError("No se encontró la sección. Usa --headings para ver sus títulos y líneas.")
+    if len(matches) > 1:
+        raise KBError("El nombre de la sección es ambiguo. Usa --headings y su línea (por ejemplo, --section L24).")
+    start, depth, title = matches[0]
+    end = next((index for index, level, _ in headings if index > start and level <= depth), len(lines))
+    return replace(doc, body="\n".join([title, *lines[start + 1:end]]).rstrip())
+
+
+def search_excerpt(doc, terms, width=420):
+    # Prefer the line containing the most distinct search terms. The document
+    # header still carries the ID, path and evidence, even for metadata matches.
+    lines = doc.body.splitlines(keepends=True)
+    best = None
+    offset = 0
+    for line in lines:
+        text = normalized(line)
+        hits = [position for term in terms if (position := text.find(term)) != -1]
+        if hits and (best is None or len(hits) > best[0]):
+            best = len(hits), offset + min(hits)
+        offset += len(line)
+    text = doc.body
+    start = max(0, best[1] - width // 4) if best is not None else 0
+    # Start on a line boundary when it does not skip the match.
+    if start and (boundary := text.find("\n", start, best[1])) != -1:
+        start = boundary + 1
+    end = min(len(text), start + width)
+    snippet = ("… " if start else "") + text[start:end].strip() + (" …" if end < len(text) else "")
+    if not snippet:
+        snippet = "Coincidencia en los metadatos."
+    return replace(doc, body="Extracto · " + snippet)
+
+
 def retrieve(root, config, args):
     settings = config["retrieval"]
     overrides = ("max_documents", "max_chars", "include_unverified", "include_pending")
@@ -355,12 +417,7 @@ def retrieve(root, config, args):
         include_inactive or any(options[key] > settings[key] for key in overrides)
     ):
         raise KBError("La configuración no permite ampliaciones explícitas de recuperación.")
-    project = args.project
-    if project is None:
-        # Un show ejecutado desde otro repositorio hereda el ámbito de ese proyecto.
-        top = git(Path.cwd(), "rev-parse", "--show-toplevel", check=False)
-        if top.returncode == 0 and Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve() != root:
-            project = resolve_project(root, config, Path.cwd())
+    project = args.project if args.project is not None else current_project(root, config)
     if project is not None:
         require_project(config, project)
     projects = config["projects"]
@@ -373,9 +430,7 @@ def retrieve(root, config, args):
         and (project is None or project in doc.metadata["projects"])
     ]
     if include_pending:
-        for item, _ in pending.select_candidates(root, config, None):
-            if project is not None and item["project"] != project:
-                continue
+        for item, _ in pending.select_candidates(root, config, None, project):
             data = {
                 "id": f"pending.{item['id']}", "title": item.get("title", f"Propuesta para {item['target']}"),
                 "type": "pending", "projects": [item["project"]], "status": "pendiente",
@@ -404,6 +459,10 @@ def retrieve(root, config, args):
         doc.metadata["verification"] != "confirmed", lifecycle[doc.metadata["status"]],
         -scores.get(doc.id, 0), kinds.index(doc.metadata["type"]), doc.id,
     ))
+    if args.command == "show" and (args.headings or args.section is not None):
+        selected = [select_section(selected[0], args.section)]
+    if args.command == "search" and args.excerpt:
+        selected = [search_excerpt(doc, terms) for doc in selected[:options["max_documents"] + 1]]
     print(bounded_results(selected, options["max_documents"], options["max_chars"], terms, bool(errors)), end="")
     return 0
 
@@ -458,9 +517,13 @@ def build_parser():
 
     search = commands.add_parser("search", help="busca conocimiento por texto")
     search.add_argument("query", metavar="QUERY")
+    search.add_argument("--excerpt", action="store_true", help="muestra un extracto relevante por resultado")
     context = commands.add_parser("context", help="recupera documentos prioritarios de un proyecto")
     show = commands.add_parser("show", help="recupera un documento por su identificador")
     show.add_argument("document", metavar="DOCUMENT_ID")
+    show_mode = show.add_mutually_exclusive_group()
+    show_mode.add_argument("--headings", action="store_true", help="lista encabezados y sus rangos de líneas")
+    show_mode.add_argument("--section", metavar="HEADING", help="limita la lectura a un encabezado y sus subsecciones")
     show.add_argument("--include-inactive", action="store_true", help="incluye documentos históricos y ADR sin aceptar")
     for command in (search, context, show):
         command.add_argument("--project", required=command is not show, metavar="PROJECT_ID")
@@ -475,18 +538,26 @@ def build_parser():
     validate.add_argument("--staged", action="store_true", help="valida la instantánea del índice de Git")
     commands.add_parser("doctor", help="revisa la configuración y el hook local")
 
-    todo = subcommands(commands.add_parser("todo", help="revisa y archiva tareas completadas"), "action")
+    todo = subcommands(commands.add_parser("todo", help="consulta, cierra y archiva tareas"), "action")
+    task_list = todo.add_parser("list", help="lista IDs, títulos breves y estados de tareas")
+    task_show = todo.add_parser("show", help="muestra una sola tarea por ID")
+    task_list.add_argument("--status", choices=("open", "closed", "all"), default="open")
+    task_list.add_argument("--offset", type=int, default=0, metavar="N", help="continúa la lista desde esta posición")
+    task_show.add_argument("--offset", type=int, default=0, metavar="N", help="continúa la tarea desde este carácter")
     review = todo.add_parser("review", help="muestra tareas cerradas que aún necesitan un resumen")
     summarize = todo.add_parser("summarize", help="asocia un resumen a una tarea cerrada")
     close = todo.add_parser("close", help="cierra una tarea y guarda su resumen y evidencia")
     archive = todo.add_parser("archive", help="prepara o archiva un lote de tareas resumidas")
-    for command in (review, summarize, close, archive):
+    for command in (task_list, task_show, review, summarize, close, archive):
         command.add_argument("--project", required=True, metavar="PROJECT_ID")
-    for command in (review, archive):
+    for command in (task_list, review, archive):
         command.add_argument("--id", action="append", metavar="ID", help="selecciona tareas por ID")
         command.add_argument("--limit", type=positive_int, metavar="N", help="tamaño del lote")
         command.add_argument("--max-chars", type=positive_int, metavar="N", help="presupuesto de salida")
     review.add_argument("--offset", type=int, metavar="N", help="continúa la lectura de una tarea en este carácter")
+    task_show.add_argument("--max-chars", type=positive_int, metavar="N", help="presupuesto de salida")
+    task_show.set_defaults(limit=None)
+    task_show.add_argument("--id", required=True, nargs=1, metavar="ID")
     for command in (summarize, close):
         command.add_argument("--id", required=True, nargs=1, metavar="ID")
         command.add_argument("--summary", required=True, metavar="TEXT", help="resultado breve de la tarea")
@@ -517,6 +588,14 @@ def build_parser():
     }.items():
         sub = pending_commands.add_parser(action, help=description)
         sub.add_argument("--id", action="append", metavar="ID", help="selecciona un candidato, opción repetible")
+        if action in ("list", "review"):
+            scope = sub.add_mutually_exclusive_group()
+            scope.add_argument("--project", metavar="PROJECT_ID", help="limita la consulta a un proyecto habilitado")
+            scope.add_argument("--all", action="store_true", help="consulta explícitamente todos los proyectos habilitados")
+            sub.add_argument("--limit", type=positive_int, metavar="N", help="máximo de candidatos")
+            sub.add_argument("--max-chars", type=positive_int, metavar="N", help="presupuesto de salida")
+            sub.add_argument("--offset", type=int, default=0, metavar="N",
+                             help="continúa la lista, o un candidato en caracteres con review --id")
         if action == "consolidate":
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true", help="muestra los cambios sin escribir")

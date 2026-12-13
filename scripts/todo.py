@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 from pending import fingerprint
+from paging import apply_budget, detail_page, rows_page
 from records import KBError, check_secrets, parse_document, read_text, render_document, require_project, valid_label, write_text
 from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
 
@@ -21,6 +22,7 @@ EMPTY_TODO = "No hay tareas abiertas."
 @dataclass
 class Task:
     id: str
+    title: str
     start: int
     end: int
     indent: str
@@ -124,13 +126,46 @@ def read_tasks(lines):
                     raise KBError(f"{task_id} contiene más de un campo {label.lower()}.")
                 fields[label] = (number, value.strip())
         tasks.append(Task(
-            task_id, index, end, " " * padding, mark, state != " ",
+            task_id, task_title(text, explicit), index, end, " " * padding, mark, state != " ",
             fields.get("Resumen", (None, None))[1], fields.get("Evidencia", (None, None))[1],
             tuple(number for number, _ in fields.values()),
             any(index < position < end for position in ambiguous),
             any(index < position < end for position in code_checkboxes),
         ))
     return tasks
+
+
+def task_title(text, explicit):
+    if explicit:
+        # Use the bold heading when it includes the title. Otherwise the task
+        # text follows the bold ID and the list will shorten it to fit.
+        remainder = text[explicit.end(1):]
+        if remainder.startswith("**"):
+            text = remainder[2:]
+        else:
+            text = remainder.split("**", 1)[0]
+        text = re.sub(r"^\s*(?:[—–-]\s+)?", "", text)
+    title = text.replace("**", "").strip()
+    return title or "Sin título"
+
+
+def task_row(task):
+    state = "cerrada" if task.closed else "abierta"
+    title = task.title
+    priority = re.match(r"(Alta|Media|Baja)(?:\s*\([^)]*\))?:\s*", title, re.IGNORECASE)
+    if priority:
+        state += " · " + priority[1].lower()
+        title = title[priority.end():]
+    if len(title) > 100:
+        title = title[:99].rstrip() + "…"
+    return f"{task.id} · {state} · {title}"
+
+
+def task_detail(lines, task, tasks):
+    nested = {line for other in tasks if task.start < other.start < task.end
+              for line in range(other.start, other.end)}
+    body = "\n".join(lines[line] for line in range(task.start, task.end) if line not in nested)
+    return f"[{task.id}]\n{body.rstrip()}"
 
 
 def select_tasks(tasks, ids):
@@ -159,20 +194,7 @@ def normalize_empty_marker(lines):
 
 
 def review_page(block, task_id, offset, max_chars, identified):
-    remaining = block[offset:]
-    if len(remaining) < max_chars:
-        print(remaining)
-        return
-    if len(remaining) == max_chars:
-        print(remaining, end="")
-        return
-    label = "" if identified else task_id + " "
-    room = max_chars - len(f"\n[{label}+{offset + max_chars}]\n")
-    if room > 0:
-        print(remaining[:room] + f"\n[{label}+{offset + room}]")
-    else:
-        print("…", end="")
-
+    print(detail_page(block, offset, max_chars, "" if identified else task_id), end="")
 
 def review_tasks(lines, tasks, limit, max_chars, offset, identified):
     if not tasks:
@@ -296,10 +318,10 @@ def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, ar
     preview = f"Archivo del lote · {path}\n\n{contents}\n\nHuella del archivado: {digest}\n"
     if blocked:
         preview = "Se conservan tareas con casillas que requieren revisión manual.\n" + preview
-    if len(preview) > args.max_chars:
-        raise KBError("La vista previa supera el presupuesto. Selecciona menos tareas.")
-    print(preview, end="")
     if args.dry_run or args.approve is None:
+        if len(preview) > args.max_chars:
+            raise KBError("La vista previa supera el presupuesto. Selecciona menos tareas.")
+        print(preview, end="")
         return
     if args.approve != digest:
         raise KBError("La huella del archivado ha cambiado. Prepara otra vista previa.")
@@ -323,6 +345,8 @@ def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, ar
         if restore_errors:
             raise KBError("Revisa los archivos que no se pudieron restaurar: " + ", ".join(restore_errors)) from None
         raise
+    ids = ", ".join(task.id for task in batch)
+    print(f"Tareas archivadas ({len(batch)}): {ids}.\n{path}")
 
 
 def todo_command(root, config, config_raw, args):
@@ -344,13 +368,18 @@ def todo_command(root, config, config_raw, args):
             raise KBError(f"{task.id} contiene subtareas abiertas o casillas que requieren revisión manual.")
         save_task_summary(root, doc, raw, lines, task, args)
         return
-    settings = config["retrieval"]
-    for key, default in (("limit", settings["max_documents"]), ("max_chars", settings["max_chars"])):
-        value = getattr(args, key)
-        if value is None:
-            setattr(args, key, default)
-        elif value > default and not settings["allow_explicit_override"]:
-            raise KBError("La configuración no permite ampliar el presupuesto.")
+    apply_budget(config, args)
+    if args.action == "list":
+        filtered = [task_row(task) for task in selected if args.status == "all"
+                    or task.closed == (args.status == "closed")]
+        if not filtered and not args.offset:
+            print("No hay tareas con ese estado.\n"[:args.max_chars], end="")
+        else:
+            print(rows_page(filtered, args.offset, args.limit, args.max_chars), end="")
+        return
+    if args.action == "show":
+        print(detail_page(task_detail(lines, selected[0], tasks), args.offset, args.max_chars), end="")
+        return
     if args.action == "review":
         identified = bool(args.id and len(args.id) == 1)
         if args.offset is not None and (not identified or args.offset < 0):

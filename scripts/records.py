@@ -371,6 +371,14 @@ def resolve_project(root, config, path):
     return candidates[0]
 
 
+def current_project(root, config):
+    """Resolve an external checkout, leaving KnowledgeBase itself unscoped."""
+    top = git(Path.cwd(), "rev-parse", "--show-toplevel", check=False)
+    if top.returncode == 0 and Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve() != root:
+        return resolve_project(root, config, Path.cwd())
+    return None
+
+
 def document_type(relative):
     parts = safe_parts(relative)
     if is_index(relative):
@@ -397,6 +405,7 @@ class Document:
     path: str
     metadata: dict
     body: str
+    body_line: int = 1
 
     @property
     def id(self):
@@ -458,7 +467,8 @@ def parse_document(path, text, config):
             raise KBError("Un ADR aceptado debe salir del estado de borrador.")
     elif "decision_status" in data:
         raise KBError("decision_status se reserva para los ADR.")
-    return Document(path, data, "".join(lines[end + 1:]).strip())
+    start = next((index for index in range(end + 1, len(lines)) if lines[index].strip()), len(lines))
+    return Document(path, data, "".join(lines[start:]).rstrip(), start + 1)
 
 
 def render_document(data, body):

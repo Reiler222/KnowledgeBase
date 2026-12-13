@@ -8,9 +8,10 @@ import re
 import sys
 from dataclasses import dataclass
 
+from paging import apply_budget, detail_page, rows_page
 from records import (
     EVIDENCE_TYPES, KBError, PROJECT_TYPES, RECORD_ID, VERIFICATIONS, check_secrets,
-    document_type, dump_yaml, git, parse_document, read_text, read_yaml, render_document,
+    current_project, document_type, dump_yaml, git, parse_document, read_text, read_yaml, render_document,
     require_project, safe_path, valid_date, valid_label, valid_string, write_text,
 )
 from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
@@ -96,21 +97,29 @@ def parse_candidate(path, raw, config):
     return item
 
 
-def candidates(root, config):
+def candidates(root, config, project=None, ids=None):
     directory = safe_path(root, ".pending")
     if not directory.exists():
         return {}
     if not directory.is_dir():
         raise KBError(".pending debe ser un directorio.")
     found = {}
-    for entry in sorted(directory.glob("*.yaml")):
+    entries = ([root / candidate_path(candidate_id) for candidate_id in sorted(set(ids))]
+               if ids else sorted(directory.glob("*.yaml")))
+    for entry in entries:
         path = f".pending/{entry.name}"
         try:
             raw = read_text(root, path)
             if raw is None:
                 continue
+            if project is not None:
+                metadata = read_yaml(raw)
+                if isinstance(metadata, dict) and metadata.get("project") != project:
+                    continue
             item = parse_candidate(path, raw, config)
         except KBError as error:
+            if project is not None:
+                raise KBError("Hay un candidato inválido. Revisa los archivos locales de .pending/.") from None
             raise KBError(f"{path}: {error}") from None
         found[item["id"]] = (item, raw)
     return found
@@ -190,8 +199,8 @@ def add_candidate(root, config, args):
     print(f"Candidato guardado en {path}.")
 
 
-def select_candidates(root, config, ids):
-    existing = candidates(root, config)
+def select_candidates(root, config, ids, project=None):
+    existing = candidates(root, config, project, ids)
     enabled = {key: pair for key, pair in existing.items() if config["projects"][pair[0]["project"]]["enabled"]}
     if ids:
         if not set(ids) <= enabled.keys():
@@ -204,20 +213,39 @@ def pending_summary(item):
     return f"{item['id']} · {item['project']} · {item['target']} · {item['verification']} · {item['date']}"
 
 
+def review_block(item):
+    lines = [pending_summary(item)]
+    if "section" in item:
+        lines.append(f"  Sección que se va a sustituir · {item['section']}")
+    if item.get("promotion"):
+        lines.append("  Promoción a activo y confirmado · Revisa la evidencia de todo el documento.")
+    source = item["source"]
+    lines.extend([f"  Fuente: {source['type']} · {source['reference']}", f"  Motivo: {item['reason']}"])
+    if item["proposal"]:
+        lines.extend(["", item["proposal"]])
+    return "\n".join(lines)
+
+
 def review_candidates(root, config, args):
-    selected = select_candidates(root, config, args.id)
-    if not selected:
-        print("No hay candidatos de proyectos habilitados.")
-    for item, _ in selected:
-        print(pending_summary(item))
-        if args.action == "review":
-            source = item["source"]
-            if "section" in item:
-                print(f"  Sección que se va a sustituir · {item['section']}")
-            if item.get("promotion"):
-                print("  Promoción a activo y confirmado · Revisa la evidencia de todo el documento.")
-            print(f"  Fuente: {source['type']} · {source['reference']}\n  Motivo: {item['reason']}\n")
-            print(item["proposal"], end="\n\n")
+    apply_budget(config, args)
+    project = args.project
+    if project is None and not args.all:
+        project = current_project(root, config)
+    if project is not None:
+        require_project(config, project)
+    selected = select_candidates(root, config, args.id, project)
+    items = [item for item, _ in selected]
+    if not (project or args.all or args.id) and len({item["project"] for item in items}) > 1:
+        raise KBError("Hay candidatos de varios proyectos. Indica --project, --id o --all.")
+    identified = args.action == "review" and bool(args.id and len(set(args.id)) == 1)
+    if identified:
+        print(detail_page(review_block(items[0]), args.offset, args.max_chars), end="")
+        return
+    if not items and not args.offset:
+        print("No hay candidatos en el ámbito seleccionado.\n"[:args.max_chars], end="")
+        return
+    format_item = review_block if args.action == "review" else pending_summary
+    print(rows_page([format_item(item) for item in items], args.offset, args.limit, args.max_chars), end="")
 
 
 @dataclass
@@ -343,19 +371,20 @@ def consolidate(root, config, config_raw, args):
     if not changes:
         print("No hay cambios que consolidar.")
         return
-    for change in changes:
-        print("".join(difflib.unified_diff(
-            (change.before or "").splitlines(keepends=True),
-            (change.after or "").splitlines(keepends=True),
-            fromfile=change.path if change.before is not None else "(nuevo)",
-            tofile=change.path if change.after is not None else "(retirado)",
-        )), end="")
     payload = json.dumps([
         fingerprint(config_raw), [fingerprint(raw) for _, raw in selected],
         [(change.path, fingerprint(change.before), fingerprint(change.after)) for change in changes],
     ])
     approval = fingerprint(payload)
-    print(f"Huella del lote: {approval}")
+    if args.approve is None:
+        for change in changes:
+            print("".join(difflib.unified_diff(
+                (change.before or "").splitlines(keepends=True),
+                (change.after or "").splitlines(keepends=True),
+                fromfile=change.path if change.before is not None else "(nuevo)",
+                tofile=change.path if change.after is not None else "(retirado)",
+            )), end="")
+        print(f"Huella del lote: {approval}")
     if args.dry_run:
         return
     if args.approve is None and sys.stdin.isatty():
@@ -369,7 +398,7 @@ def consolidate(root, config, config_raw, args):
             raise KBError("Los documentos han cambiado. Revisa el lote de nuevo.")
     for change in changes:
         write_text(root, change.path, change.after, change.before)
-    print(f"Lote consolidado en {len(changes)} archivos. Los candidatos se conservan hasta publicación o descarte autorizado.")
+    print(f"Lote consolidado en {len(changes)} archivos: " + ", ".join(change.path for change in changes))
 
 
 def published_commit(root, ref):
