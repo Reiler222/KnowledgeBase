@@ -69,7 +69,7 @@ python3 scripts/knowledge.py show knowledge.renderizado --project ejemplo --sect
 python3 scripts/knowledge.py search 'renderizado isométrico' --project ejemplo --excerpt
 ```
 
-Busca por ID, título, etiquetas y cuerpo. La recuperación ordinaria y el índice incluyen documentos activos y confirmados, y los ADR deben estar aceptados. Para consultar por ID un documento histórico o un ADR sin aceptar, usa `show ID --include-inactive` con autorización explícita. Los registros disputados quedan fuera de la recuperación. `show` sin `--project` resuelve el ámbito del repositorio Git actual. Desde KnowledgeBase o fuera de Git, admite un ID que pertenezca a un único proyecto habilitado.
+Busca por ID, título, etiquetas y cuerpo. La recuperación ordinaria y el índice incluyen documentos activos y confirmados, y los ADR deben estar aceptados. Para consultar por ID un documento histórico o un ADR sin aceptar, usa `show ID --include-inactive` con autorización explícita. Los registros disputados quedan fuera de la recuperación. Desde el checkout de un proyecto registrado, `show`, `search`, `context`, `todo` y `pending` pueden resolver el ámbito en la misma llamada. Si ya conoces el ID, puedes indicar `--project`; el registro debe estar habilitado y cubrir los remotos del checkout activo. Si cambia el repositorio o falla la identificación, vuelve a resolver el ámbito. Desde KnowledgeBase, `show` admite un ID de documento que pertenezca a un único proyecto habilitado. Los comandos de tareas, búsquedas, contexto y creación de candidatos requieren `--project` cuando se ejecutan sin un checkout de proyecto.
 
 `--headings` devuelve títulos y rangos de líneas del archivo. `--section` incluye el encabezado elegido y sus subsecciones. Si hay títulos repetidos, selecciona la línea del encabezado con `--section L24` usando el número que devolvió `--headings`. `search --excerpt` muestra un fragmento cercano a la coincidencia y conserva las referencias del documento.
 
@@ -121,7 +121,7 @@ python3 scripts/knowledge.py pending consolidate --dry-run --id renderizado
 python3 scripts/knowledge.py pending consolidate --id renderizado --approve HUELLA_DEL_LOTE
 ```
 
-`pending list` y `pending review` heredan el ámbito de un checkout externo reconocido. En la raíz de KnowledgeBase puedes indicar `--project`, un `--id` concreto o `--all` para una consulta global. El identificador de un candidato no amplía el ámbito de un checkout externo. `--limit` y `--max-chars` acotan la salida. En una lista o revisión de varios candidatos, `--offset` continúa la lista. Para leer un candidato largo, usa `review --id ID` y el desplazamiento en caracteres indicado. La revisión de un lote completo antes de consolidarlo sigue disponible mediante `pending consolidate --dry-run`.
+`pending` hereda el ámbito de un checkout externo reconocido, incluso al consolidar o retirar candidatos. En la raíz de KnowledgeBase puedes listar y revisar por `--project` o por `--id`. Usa `--all` para incluir todos los proyectos habilitados. La consolidación desde la raíz requiere `--project` o IDs explícitos. El identificador de un candidato no amplía el ámbito de un checkout externo y `--all` no está disponible desde ese checkout. `--limit` y `--max-chars` acotan la salida. En una lista o revisión de varios candidatos, `--offset` continúa la lista. Para leer un candidato largo, usa `review --id ID` y el desplazamiento en caracteres indicado. La revisión de un lote completo antes de consolidarlo sigue disponible mediante `pending consolidate --dry-run`.
 
 Usa `--stdin` para pasar Markdown de varias líneas por la entrada estándar. `--title` es obligatorio al crear una nota o un ADR nuevo. El estado predeterminado es `unverified`. Si cambia la fuente, la verificación o la versión base de una propuesta existente, repite `pending add` con su ID original y `--replace`. Revisa y autoriza la huella del lote actualizado.
 
@@ -156,7 +156,7 @@ La validación local detecta patrones representativos de secretos, sin mostrar l
 
 ### Benchmark de recuperación
 
-Ejecuta `python3 scripts/benchmark.py --baseline-ref REV_ANTERIOR --details` con una revisión local anterior a los comandos selectivos. El script copia únicamente el código de la CLI a repositorios temporales, genera datos sintéticos y mide caracteres, bloques documentales, invocaciones, líneas repetidas y tiempo local. Usa `--repeats` para variar las repeticiones. La salida en caracteres no mide tokens.
+Ejecuta `python3 scripts/benchmark.py --baseline-ref REV_ANTERIOR --details` con una revisión local anterior a los comandos selectivos. El script copia únicamente el código de la CLI a repositorios temporales, genera datos sintéticos y mide caracteres, bloques documentales, invocaciones, líneas repetidas y tiempo local. Usa `--repeats` para variar las repeticiones. `--scope --baseline-ref REV_ANTES_DEL_AMBITO` compara una consulta tras `project resolve` con la resolución en la misma llamada, desde un checkout sintético. La salida en caracteres no mide tokens.
 
 Medición local de referencia contra `0707044` (tres repeticiones por versión):
 
@@ -171,6 +171,8 @@ Medición local de referencia contra `0707044` (tres repeticiones por versión):
 | Revisar y archivar | 632 → 402 |
 
 En total, 24.988 → 6.414 caracteres, 14 → 12 bloques documentales y 2.841 → 172 caracteres de líneas repetidas. Las lecturas o invocaciones pasaron de 13 a 14 porque localizar primero el ID de la tarea requiere un paso adicional. La mediana local fue 0,755 → 0,930 s en esa ejecución. Estas cifras describen los recorridos del benchmark, con sus datos sintéticos y su presupuesto por comando.
+
+En el recorrido de ámbito implícito, `--scope --baseline-ref 99858a7` midió 6 → 3 invocaciones y 605 → 590 caracteres de salida. Las tres consultas recuperaron los mismos tres bloques sintéticos.
 
 ## Reutilizar KnowledgeBase como plantilla
 

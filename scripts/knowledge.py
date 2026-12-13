@@ -417,9 +417,7 @@ def retrieve(root, config, args):
         include_inactive or any(options[key] > settings[key] for key in overrides)
     ):
         raise KBError("La configuración no permite ampliaciones explícitas de recuperación.")
-    project = args.project if args.project is not None else current_project(root, config)
-    if project is not None:
-        require_project(config, project)
+    project = current_project(root, config, args.project, required=args.command != "show")
     projects = config["projects"]
     include_pending = options["include_pending"]
     include_unverified = options["include_unverified"]
@@ -526,7 +524,7 @@ def build_parser():
     show_mode.add_argument("--section", metavar="HEADING", help="limita la lectura a un encabezado y sus subsecciones")
     show.add_argument("--include-inactive", action="store_true", help="incluye documentos históricos y ADR sin aceptar")
     for command in (search, context, show):
-        command.add_argument("--project", required=command is not show, metavar="PROJECT_ID")
+        command.add_argument("--project", metavar="PROJECT_ID", help="proyecto habilitado; se infiere en su checkout")
         command.add_argument("--max-documents", type=positive_int, metavar="N", help="límite autorizado de documentos")
         command.add_argument("--max-chars", type=positive_int, metavar="N", help="límite autorizado de caracteres")
         command.add_argument("--include-unverified", action="store_true", default=None, help="incluye borradores y registros sin verificar")
@@ -549,7 +547,7 @@ def build_parser():
     close = todo.add_parser("close", help="cierra una tarea y guarda su resumen y evidencia")
     archive = todo.add_parser("archive", help="prepara o archiva un lote de tareas resumidas")
     for command in (task_list, task_show, review, summarize, close, archive):
-        command.add_argument("--project", required=True, metavar="PROJECT_ID")
+        command.add_argument("--project", metavar="PROJECT_ID", help="proyecto habilitado; se infiere en su checkout")
     for command in (task_list, review, archive):
         command.add_argument("--id", action="append", metavar="ID", help="selecciona tareas por ID")
         command.add_argument("--limit", type=positive_int, metavar="N", help="tamaño del lote")
@@ -569,7 +567,7 @@ def build_parser():
     pending_commands = subcommands(commands.add_parser("pending", help="gestiona candidatos locales"), "action")
     add = pending_commands.add_parser("add", help="guarda una propuesta dentro del ámbito autorizado")
     add.add_argument("--id", required=True, metavar="ID", help="identificador del candidato")
-    add.add_argument("--project", required=True, metavar="PROJECT_ID")
+    add.add_argument("--project", metavar="PROJECT_ID", help="proyecto habilitado; se infiere en su checkout")
     add.add_argument("--target", required=True, metavar="PATH", help="ruta relativa del documento objetivo")
     add.add_argument("--title", metavar="TITLE", help="título de un documento nuevo")
     add.add_argument("--section", metavar="HEADING", help="sustituye el contenido de un encabezado como «## Objetivos»")
@@ -597,6 +595,7 @@ def build_parser():
             sub.add_argument("--offset", type=int, default=0, metavar="N",
                              help="continúa la lista, o un candidato en caracteres con review --id")
         if action == "consolidate":
+            sub.add_argument("--project", metavar="PROJECT_ID", help="limita el lote a un proyecto habilitado")
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true", help="muestra los cambios sin escribir")
             mode.add_argument("--approve", metavar="HASH", help="autoriza la huella de un lote revisado")
@@ -606,6 +605,7 @@ def build_parser():
     }.items():
         sub = pending_commands.add_parser(action, help=description)
         sub.add_argument("--id", action="append", required=True, metavar="ID", help="selecciona un candidato, opción repetible")
+        sub.add_argument("--project", metavar="PROJECT_ID", help="limita la retirada a un proyecto habilitado")
         sub.add_argument("--confirm", action="store_true", help="confirma la retirada de los IDs seleccionados")
         if action == "published":
             sub.add_argument("--ref", default="origin/main", metavar="REF", help="referencia local de seguimiento remoto")
@@ -634,7 +634,7 @@ def main(root=ROOT, argv=None):
         elif args.action == "consolidate":
             pending.consolidate(root, config, raw, args)
         elif args.action in ("published", "discard"):
-            pending.remove_candidates(root, config, args)
+            pending.remove_candidates(root, config, raw, args)
         else:
             pending.review_candidates(root, config, args)
         return 0

@@ -321,13 +321,24 @@ def require_project(config, project, enabled=True):
     return data
 
 
+def git_worktree(path):
+    result = git(path, "rev-parse", "--show-toplevel", check=False)
+    if result.returncode == 0:
+        return Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve()
+    return None
+
+
 def resolve_project(root, config, path):
     if not path.is_dir():
         raise KBError("La ruta del proyecto debe ser un directorio.")
-    worktree = git(path, "rev-parse", "--show-toplevel", check=False)
-    if worktree.returncode:
+    worktree = git_worktree(path)
+    if worktree is None:
         raise KBError("La ruta no pertenece a un directorio de trabajo Git.")
-    remote_urls = git(path, "config", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$", check=False)
+    return resolve_worktree(root, config, worktree)
+
+
+def resolve_worktree(root, config, worktree, requested=None):
+    remote_urls = git(worktree, "config", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$", check=False)
     if remote_urls.returncode not in (0, 1):
         raise KBError("No se pudieron leer los remotos del proyecto.")
     remotes = set()
@@ -342,41 +353,48 @@ def resolve_project(root, config, path):
             unidentified = True
     candidates = []
     if remotes:
-        associations = {
-            project: set(project_repositories(data))
-            for project, data in config["projects"].items()
-        }
+        associations = {project: set(project_repositories(data)) for project, data in config["projects"].items()}
         candidates = [project for project, repositories in associations.items() if remotes <= repositories]
         partial_match = any(remotes & repositories for repositories in associations.values())
-        if partial_match and (len(candidates) != 1 or unidentified):
-            raise KBError("Los remotos o sus asociaciones son ambiguos. Indica el identificador de proyecto explícitamente.")
+        if requested is None and partial_match and (len(candidates) != 1 or unidentified):
+            raise KBError("Los remotos o sus asociaciones son ambiguos. Indica --project si un registro autorizado cubre todos los remotos.")
     if not remote_urls.stdout:
         local_text = read_text(root, "config.local.yaml")
         if local_text is not None:
             local = read_yaml(local_text)
             if not isinstance(local, dict) or not isinstance(local.get("paths", {}), dict):
                 raise KBError("config.local.yaml debe contener un mapa paths.")
-            top = Path(os.fsdecode(worktree.stdout.removesuffix(b"\n"))).resolve()
             for project, location in local.get("paths", {}).items():
                 if project not in config["projects"] or not valid_label(location):
                     raise KBError("Asociación inválida en config.local.yaml.")
                 local_path = Path(location).expanduser()
                 if not local_path.is_absolute():
                     raise KBError("Las asociaciones de config.local.yaml requieren rutas absolutas.")
-                if local_path.resolve() == top:
+                if local_path.resolve() == worktree:
                     candidates.append(project)
+    if requested is not None:
+        if unidentified or requested not in candidates:
+            raise KBError("El proyecto indicado no está autorizado para este repositorio.")
+        require_project(config, requested)
+        return requested
     if len(candidates) != 1:
         raise KBError("No se ha podido identificar exactamente un proyecto registrado.")
     require_project(config, candidates[0])
     return candidates[0]
 
 
-def current_project(root, config):
-    """Resolve an external checkout, leaving KnowledgeBase itself unscoped."""
-    top = git(Path.cwd(), "rev-parse", "--show-toplevel", check=False)
-    if top.returncode == 0 and Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve() != root:
-        return resolve_project(root, config, Path.cwd())
-    return None
+def current_project(root, config, requested=None, *, required=False, global_scope=False):
+    """Use a registered checkout scope, or an explicit selection in KnowledgeBase."""
+    worktree = git_worktree(Path.cwd())
+    if worktree is not None and worktree != root.resolve():
+        if global_scope:
+            raise KBError("La consulta global solo está disponible fuera de un checkout de proyecto.")
+        return resolve_worktree(root, config, worktree, requested)
+    if requested is not None:
+        require_project(config, requested)
+    elif required:
+        raise KBError("Indica --project al ejecutar el comando fuera del checkout del proyecto.")
+    return requested
 
 
 def document_type(relative):

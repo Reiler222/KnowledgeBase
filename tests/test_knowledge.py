@@ -94,7 +94,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         return self.cli("pending", "add", *args, *extra, **kwargs)
 
     def approval(self, *extra):
-        result = self.cli("pending", "consolidate", "--dry-run", *extra)
+        result = self.cli("pending", "consolidate", "--project", "demo", "--dry-run", *extra)
         return re.search(r"Huella del lote: ([a-f0-9]{64})", result.stdout)[1], result.stdout
 
     def stage_valid_repo(self):
@@ -203,6 +203,101 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("project", "disable", "otro")
         self.assertNotIn("ajeno", self.cli("pending", "review", "--all").stdout)
         self.cli("pending", "list", "--project", "otro", ok=False)
+
+    def external_checkout(self, name="trabajo", remote="example-user/demo"):
+        checkout = self.temp / name
+        checkout.mkdir()
+        self.git("init", "-q", cwd=checkout)
+        if remote:
+            self.git("remote", "add", "origin", f"https://github.com/{remote}.git", cwd=checkout)
+        return checkout
+
+    def test_external_todo_scope_and_revalidation_without_registration(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        for project, text in (("demo", "Trabajo de demo"), ("otro", "Trabajo ajeno")):
+            self.cli("project", "new", project)
+            path = self.repo / f"projects/{project}/TODO.md"
+            path.write_text(path.read_text() + f"\n- [ ] **T-01** {text}.\n")
+        checkout = self.external_checkout()
+        nested = checkout / "subdir"
+        nested.mkdir()
+        self.assertIn("Trabajo de demo", self.cli("todo", "list", cwd=nested).stdout)
+        self.assertIn("Trabajo de demo", self.cli("todo", "show", "--id", "T-01", "--project", "demo", cwd=nested).stdout)
+        rejected = self.cli("todo", "show", "--id", "T-01", "--project", "otro", cwd=nested, ok=False)
+        self.assertEqual(rejected.stdout, "")
+        self.cli("todo", "list", ok=False)
+        self.assertIn("Trabajo ajeno", self.cli("todo", "list", "--project", "otro").stdout)
+        self.cli("todo", "close", "--id", "T-01", "--summary", "Se completó la comprobación de demo.", cwd=checkout)
+        archive = ("todo", "archive", "--id", "T-01")
+        preview = self.cli(*archive, "--dry-run", cwd=checkout).stdout
+        approval = re.search(r"Huella del archivado: ([a-f0-9]{64})", preview)[1]
+        self.cli("project", "disable", "demo")
+        self.cli(*archive, "--approve", approval, cwd=checkout, ok=False)
+        self.cli("todo", "show", "--project", "demo", "--id", "T-01", cwd=checkout, ok=False)
+        self.assertFalse((self.repo / "knowledge/demo/history").exists())
+        self.cli("project", "enable", "demo")
+        preview = self.cli(*archive, "--dry-run", cwd=checkout).stdout
+        approval = re.search(r"Huella del archivado: ([a-f0-9]{64})", preview)[1]
+        self.cli(*archive, "--approve", approval, cwd=checkout)
+        self.assertEqual(len(list((self.repo / "knowledge/demo/history").glob("*.md"))), 1)
+        self.assertIn("- [ ]", (self.repo / "projects/otro/TODO.md").read_text())
+        unknown = self.external_checkout("desconocido", "example-user/desconocido")
+        before = (self.repo / "config.yaml").read_bytes()
+        self.cli("todo", "list", "--project", "demo", cwd=unknown, ok=False)
+        self.cli("pending", "list", cwd=unknown, ok=False)
+        self.assertEqual((self.repo / "config.yaml").read_bytes(), before)
+
+    def test_multiple_remotes_and_explicit_scope_only_disambiguates_authorized_records(self):
+        self.register()
+        self.register("compartido", "example-user/demo")
+        self.cli("project", "add-repo", "demo", "--repo", "example-user/segundo")
+        self.cli("project", "new", "demo")
+        self.cli("project", "new", "compartido")
+        self.document()
+        checkout = self.external_checkout()
+        for cmd in (("todo", "list"), ("pending", "list"), ("show", "knowledge.notas"), ("search", "capas")):
+            self.assertIn("ambiguos", self.cli(*cmd, cwd=checkout, ok=False).stderr)
+        self.assertIn("knowledge.notas", self.cli("search", "capas", "--project", "demo", cwd=checkout).stdout)
+        self.git("remote", "add", "segunda", "git@github.com:example-user/segundo.git", cwd=checkout)
+        self.assertIn("knowledge.notas", self.cli("context", cwd=checkout).stdout)
+        self.cli("todo", "list", "--project", "compartido", cwd=checkout, ok=False)
+        self.git("config", "remote.origin.pushurl", "https://github.com/example-user/no-autorizado.git", cwd=checkout)
+        rejected = self.cli("show", "knowledge.notas", "--project", "demo", cwd=checkout, ok=False)
+        self.assertEqual(rejected.stdout, "")
+        self.cli("search", "capas", ok=False)
+        self.cli("context", ok=False)
+
+    def test_external_candidate_writes_cannot_escape_repository_scope(self):
+        self.register()
+        self.register("otro", "example-user/otro")
+        checkout = self.external_checkout()
+        other = self.external_checkout("copia-otra", "example-user/otro")
+        add = ("pending", "add", "--title", "Nota", "--text", "Contenido comprobado.",
+               "--source", "Prueba local", "--reason", "Prueba", "--verification", "confirmed")
+        self.cli(*add, "--id", "propia", "--target", "knowledge/demo/propia.md", cwd=checkout)
+        self.cli(*add, "--id", "ajena", "--target", "knowledge/otro/ajena.md", cwd=other)
+        self.cli(*add, "--id", "traspaso", "--project", "otro", "--target", "knowledge/otro/traspaso.md", cwd=checkout, ok=False)
+        self.cli("pending", "list", "--all", cwd=checkout, ok=False)
+        self.cli("pending", "review", "--id", "ajena", cwd=checkout, ok=False)
+        self.cli("pending", "consolidate", "--dry-run", ok=False)
+        self.cli("pending", "consolidate", "--id", "propia", "--id", "ajena", "--dry-run", cwd=checkout, ok=False)
+        self.cli("pending", "discard", "--id", "ajena", "--confirm", cwd=checkout, ok=False)
+        self.cli("pending", "published", "--id", "ajena", "--confirm", cwd=checkout, ok=False)
+        preview = self.cli("pending", "consolidate", "--dry-run", cwd=checkout).stdout
+        self.assertIn("knowledge/demo/propia.md", preview)
+        self.assertNotIn("knowledge/otro/ajena.md", preview)
+        approval = re.search(r"Huella del lote: ([a-f0-9]{64})", preview)[1]
+        self.cli("pending", "consolidate", "--approve", approval, cwd=other, ok=False)
+        self.assertFalse((self.repo / "knowledge/demo/propia.md").exists())
+        self.cli("pending", "consolidate", "--approve", approval, cwd=checkout)
+        self.assertTrue((self.repo / "knowledge/demo/propia.md").exists())
+        self.assertFalse((self.repo / "knowledge/otro/ajena.md").exists())
+        self.cli("project", "disable", "demo")
+        self.cli("pending", "discard", "--id", "propia", "--confirm", cwd=checkout, ok=False)
+        self.assertTrue((self.repo / ".pending/propia.yaml").exists())
+        self.cli("pending", "discard", "--id", "ajena", "--confirm", cwd=other)
+        self.assertFalse((self.repo / ".pending/ajena.yaml").exists())
 
     def test_normalize_remote(self):
         for remote in (
@@ -818,7 +913,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("pending", "consolidate", "--id", "promocion", "--approve", approval)
         self.assertEqual(draft.read_text().count("Evidencia de funcionamiento."), 1)
         self.assertIn("Revisión completa de la ficha", self.cli("show", "project.demo.context").stdout)
-        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--project", "demo", "--dry-run").stdout)
         self.stage_valid_repo()
         self.git("commit", "-qm", "Promoción y evidencia publicadas")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
@@ -867,18 +962,18 @@ class KnowledgeBaseTests(unittest.TestCase):
         approval, diff = self.approval()
         self.assertIn("knowledge/demo/camara.md", diff)
         self.assertIn("INDEX.md", diff)
-        rejected = self.cli("pending", "consolidate", "--approve", "huella-inválida", ok=False)
+        rejected = self.cli("pending", "consolidate", "--project", "demo", "--approve", "huella-inválida", ok=False)
         self.assertEqual(rejected.stdout, "")
         after = {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(self.repo).parts}
         self.assertEqual(after, before)
-        applied = self.cli("pending", "consolidate", "--approve", approval).stdout
+        applied = self.cli("pending", "consolidate", "--project", "demo", "--approve", approval).stdout
         self.assertIn("knowledge/demo/camara.md", applied)
         self.assertNotIn("Renderizar desde", applied)
         self.assertNotIn("Huella del lote", applied)
         self.assertIn("cámara fija", self.cli("show", "knowledge.demo-camara").stdout)
         self.cli("validate")
         self.assertTrue((self.repo / ".pending/camara.yaml").exists())
-        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--project", "demo", "--dry-run").stdout)
 
     def test_consolidation_stale_or_conflicting_proposals(self):
         self.register()
@@ -886,7 +981,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.add(target="knowledge/demo/notas.md")
         older_hash, _ = self.approval()
         self.add(candidate="otro", target="knowledge/demo/notas.md", proposal="Usar otra cámara.")
-        result = self.cli("pending", "consolidate", "--dry-run", ok=False)
+        result = self.cli("pending", "consolidate", "--project", "demo", "--dry-run", ok=False)
         self.assertIn("dos propuestas", result.stderr)
         existing.write_text(existing.read_text() + "\nModificación intermedia.\n")
         result = self.cli("pending", "consolidate", "--id", "camara", "--approve", older_hash, ok=False)
@@ -917,7 +1012,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertIn("~~~md\n## Configuración\n~~~", result)
         self.assertIn("## Configuración\n\nModo corregido.\n\n## Validación\n\nPrueba conservada.", result)
         self.assertNotIn("Ajustes antiguos.", result)
-        self.assertIn("ya está", self.cli("pending", "consolidate", "--dry-run").stdout)
+        self.assertIn("ya está", self.cli("pending", "consolidate", "--project", "demo", "--dry-run").stdout)
         self.stage_valid_repo()
         self.git("commit", "-qm", "Corrección editorial verificada")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
@@ -929,7 +1024,7 @@ class KnowledgeBaseTests(unittest.TestCase):
                              type="adr", decision_status="accepted", body="## Decisión\n\nCámara fija.")
         before = path.read_text()
         self.add(target="projects/demo/decisions/camara.md", section="## Decisión", proposal="Cámara móvil.")
-        result = self.cli("pending", "consolidate", "--dry-run", ok=False)
+        result = self.cli("pending", "consolidate", "--project", "demo", "--dry-run", ok=False)
         self.assertIn("ADR ya se ha resuelto", result.stderr)
         self.assertEqual(path.read_text(), before)
 

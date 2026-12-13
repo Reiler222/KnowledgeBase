@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from pending import fingerprint
 from paging import apply_budget, detail_page, rows_page
-from records import KBError, check_secrets, parse_document, read_text, render_document, require_project, valid_label, write_text
+from records import KBError, check_secrets, current_project, parse_document, read_text, render_document, valid_label, write_text
 from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
 
 
@@ -350,7 +350,7 @@ def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, ar
 
 
 def todo_command(root, config, config_raw, args):
-    require_project(config, args.project)
+    args.project = current_project(root, config, args.project, required=True)
     path = f"projects/{args.project}/TODO.md"
     raw = read_text(root, path)
     if raw is None:

@@ -12,7 +12,7 @@ from paging import apply_budget, detail_page, rows_page
 from records import (
     EVIDENCE_TYPES, KBError, PROJECT_TYPES, RECORD_ID, VERIFICATIONS, check_secrets,
     current_project, document_type, dump_yaml, git, parse_document, read_text, read_yaml, render_document,
-    require_project, safe_path, valid_date, valid_label, valid_string, write_text,
+    safe_path, valid_date, valid_label, valid_string, write_text,
 )
 from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
 
@@ -137,7 +137,7 @@ def target_document(path, content, config, project):
 
 
 def add_candidate(root, config, args):
-    require_project(config, args.project)
+    args.project = current_project(root, config, args.project, required=True)
     path = candidate_path(args.id)
     kind, owner = document_type(args.target)
     if kind != "knowledge" and args.project != owner:
@@ -228,11 +228,7 @@ def review_block(item):
 
 def review_candidates(root, config, args):
     apply_budget(config, args)
-    project = args.project
-    if project is None and not args.all:
-        project = current_project(root, config)
-    if project is not None:
-        require_project(config, project)
+    project = current_project(root, config, args.project, global_scope=args.all)
     selected = select_candidates(root, config, args.id, project)
     items = [item for item, _ in selected]
     if not (project or args.all or args.id) and len({item["project"] for item in items}) > 1:
@@ -360,7 +356,8 @@ def consolidation_plan(root, config, selected):
 
 
 def consolidate(root, config, config_raw, args):
-    selected = select_candidates(root, config, args.id)
+    project = current_project(root, config, args.project, required=not args.id)
+    selected = select_candidates(root, config, args.id, project)
     changes, errors, messages = consolidation_plan(root, config, selected)
     for message in messages:
         print(message)
@@ -391,8 +388,9 @@ def consolidate(root, config, config_raw, args):
         args.approve = input("Para autorizar el lote mostrado, introduce su huella: ").strip()
     if args.approve != approval:
         raise KBError("El lote requiere autorización mediante la huella de la propuesta revisada (--approve).")
-    if read_text(root, "config.yaml") != config_raw or select_candidates(root, config, args.id) != selected:
-        raise KBError("La configuración o los candidatos han cambiado. Revisa el lote de nuevo.")
+    if (read_text(root, "config.yaml") != config_raw or current_project(root, config, args.project) != project
+            or select_candidates(root, config, args.id, project) != selected):
+        raise KBError("La configuración, el ámbito o los candidatos han cambiado. Revisa el lote de nuevo.")
     for change in changes:
         if read_text(root, change.path) != change.before:
             raise KBError("Los documentos han cambiado. Revisa el lote de nuevo.")
@@ -411,18 +409,13 @@ def published_commit(root, ref):
     return result.stdout.decode("ascii").strip()
 
 
-def remove_candidates(root, config, args):
-    selected = {}
-    for candidate_id in sorted(set(args.id)):
-        path = candidate_path(candidate_id)
-        raw = read_text(root, path)
-        if raw is None:
-            raise KBError(f"El candidato {candidate_id} no existe.")
-        selected[path] = (parse_candidate(path, raw, config), raw)
-    print("Candidatos seleccionados · " + ", ".join(item["id"] for item, _ in selected.values()))
+def remove_candidates(root, config, config_raw, args):
+    project = current_project(root, config, args.project)
+    selected = select_candidates(root, config, args.id, project)
+    print("Candidatos seleccionados · " + ", ".join(item["id"] for item, _ in selected))
     if args.action == "published":
         commit = published_commit(root, args.ref)
-        for item, _ in selected.values():
+        for item, _ in selected:
             path = item["target"]
             blob = git(root, "cat-file", "blob", f"{commit}:{path}", check=False)
             doc = None if blob.returncode else target_document(path, blob.stdout.decode("utf-8"), config, item["project"])
@@ -431,8 +424,9 @@ def remove_candidates(root, config, args):
     if not args.confirm:
         print("Revisa la selección y usa --confirm para retirar esos candidatos.")
         return
-    if any(read_text(root, path) != raw for path, (_, raw) in selected.items()):
-        raise KBError("Los candidatos han cambiado. Revisa la selección de nuevo.")
-    for path in selected:
-        safe_path(root, path).unlink()
+    if (read_text(root, "config.yaml") != config_raw or current_project(root, config, args.project) != project
+            or select_candidates(root, config, args.id, project) != selected):
+        raise KBError("La configuración, el ámbito o los candidatos han cambiado. Revisa la selección de nuevo.")
+    for item, _ in selected:
+        safe_path(root, candidate_path(item["id"])).unlink()
     print(f"Candidatos retirados · {len(selected)}.")

@@ -30,8 +30,8 @@ def run(root, *command):
     return result.stdout
 
 
-def cli(root, *args):
-    return run(root, sys.executable, "-B", "scripts/knowledge.py", *args)
+def cli(root, *args, cwd=None):
+    return run(cwd or root, sys.executable, "-B", str(root / "scripts/knowledge.py"), *args)
 
 
 def put(root, relative, text):
@@ -55,7 +55,8 @@ def fixture(root, sources):
     config = {
         "version": 1,
         "scope": {"mode": "authorized-code-projects-only", "default_allow": False},
-        "projects": {"demo": {"name": "Demo sintética", "enabled": True, "index_topics": ["tema"]},
+        "projects": {"demo": {"name": "Demo sintética", "enabled": True, "index_topics": ["tema"],
+                              "repository": "example-user/demo"},
                      "otro": {"name": "Otro proyecto sintético", "enabled": True}},
         "retrieval": {"mode": "selective", "max_documents": 3, "max_chars": 6000, "reuse_session_context": True,
                       "automatic_full_context": False, "automatic_refresh": False, "allow_explicit_override": True,
@@ -108,8 +109,8 @@ class Measurement:
     def read(self, root, path):
         return self.record((root / path).read_text(encoding="utf-8"), 1)
 
-    def command(self, root, *args, documents=0):
-        return self.record(cli(root, *args), documents)
+    def command(self, root, *args, documents=0, cwd=None):
+        return self.record(cli(root, *args, cwd=cwd), documents)
 
 
 def measure(root, improved):
@@ -165,15 +166,39 @@ def measure(root, improved):
     return result
 
 
-def compare(scratch, base, repeats):
+def measure_scope(root, checkout, improved):
+    results = {}
+    for name, command, expected in (
+        ("Leer una tarea por ID", ("todo", "show", "--id", "DEMO-02"), "Medición 2"),
+        ("Consultar candidatos del proyecto", ("pending", "list"), "demostracion"),
+        ("Leer una sección conocida", ("show", IDENTIFIER, "--section", "Validación"), PHRASE),
+    ):
+        measurement = results[name] = Measurement()
+        scope = ()
+        if not improved:
+            project = measurement.command(root, "project", "resolve", "--path", ".", cwd=checkout).strip()
+            assert project == "demo"
+            scope = ("--project", project)
+        output = measurement.command(root, *command, *scope, cwd=checkout, documents=1)
+        assert expected in output
+        assert "alternativa" not in output
+    return results
+
+
+def compare(scratch, base, repeats, scope=False):
     results = []
     for label, sources, improved in (("base", base, False), ("actual", ROOT / "scripts", True)):
         timings = []
         for iteration in range(repeats):
             root = scratch / f"{label}-{iteration}"
             fixture(root, sources)
+            checkout = root.with_name(root.name + "-checkout")
+            if scope:
+                checkout.mkdir()
+                run(checkout, "git", "init", "-q")
+                run(checkout, "git", "remote", "add", "origin", "https://github.com/example-user/demo.git")
             start = time.perf_counter()
-            measurements = measure(root, improved)
+            measurements = measure_scope(root, checkout, improved) if scope else measure(root, improved)
             timings.append(time.perf_counter() - start)
         results.append((measurements, statistics.median(timings)))
     return results
@@ -181,7 +206,8 @@ def compare(scratch, base, repeats):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline-ref", required=True, help="revisión Git anterior a las mejoras de la quinta auditoría")
+    parser.add_argument("--baseline-ref", required=True, help="revisión Git de referencia para el recorrido elegido")
+    parser.add_argument("--scope", action="store_true", help="compara resolver por separado con el ámbito implícito")
     parser.add_argument("--repeats", type=int, default=3, help="repeticiones por versión para la mediana de tiempo")
     parser.add_argument("--details", action="store_true", help="añade cifras por recorrido y metodología")
     args = parser.parse_args()
@@ -192,12 +218,14 @@ def main():
             scratch = Path(temp)
             baseline = run(ROOT, "git", "rev-parse", "--verify", "--end-of-options", args.baseline_ref + "^{commit}").strip()
             base = scratch / "baseline"
-            for filename in BASELINE_FILES:
+            modules = BASELINE_FILES + (("paging.py",) if args.scope else ())
+            for filename in modules:
                 put(base, filename, run(ROOT, "git", "show", f"{baseline}:scripts/{filename}"))
-            (before, before_seconds), (after, after_seconds) = compare(scratch, base, args.repeats)
+            (before, before_seconds), (after, after_seconds) = compare(scratch, base, args.repeats, args.scope)
     except (subprocess.CalledProcessError, OSError):
         parser.exit(1, "No se pudo ejecutar el benchmark. Comprueba el intérprete, Git y la revisión de referencia.\n")
-    print(f"Base {baseline[:8]} → copia actual · {args.repeats} repeticiones por versión")
+    mode = "Ámbito implícito" if args.scope else "Recuperación y lotes"
+    print(f"{mode} · base {baseline[:8]} → copia actual · {args.repeats} repeticiones por versión")
     for field, label in (("characters", "Caracteres"), ("documents", "Bloques documentales"),
                          ("calls", "Lecturas o invocaciones"), ("repeated", "Caracteres de líneas repetidas")):
         a, b = [sum(getattr(row, field) for row in version.values()) for version in (before, after)]
