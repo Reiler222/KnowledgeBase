@@ -10,9 +10,12 @@ from records import KBError, check_secrets, parse_document, read_text, render_do
 from validate import FENCE, checked_index_updates, collect_documents, render_indexes, require_shared_path, take_snapshot, validate_snapshot
 
 
-CHECKBOX = re.compile(r"^( *)([-+*]|\d+[.)])[ \t]+\[([ xX])\][ \t]+(.+)$")
+LIST_ITEM = re.compile(r"^([ \t]*)([-+*]|\d{1,9}[.)])([ \t]+)(.*)$")
+CHECKBOX = re.compile(r"^\[([ xX])\](?:[ \t]+(.*))?$")
+TASK_LIKE = re.compile(r"^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)*(?:[-+*]|\d+[.)])?\[[ xX]\](?:[ \t]|$)")
 TASK_ID = re.compile(r"^\*\*([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\*\*|[ \t]+[—–-])")
 SUMMARY_LIMIT = 240
+EMPTY_TODO = "No hay tareas abiertas."
 
 
 @dataclass
@@ -21,10 +24,13 @@ class Task:
     start: int
     end: int
     indent: str
+    checkbox: int
     closed: bool
     summary: str | None
     evidence: str | None
     fields: tuple[int, ...]
+    ambiguous: bool
+    code_checkboxes: bool
 
 
 def task_end(lines, start, indent):
@@ -36,46 +42,93 @@ def task_end(lines, start, indent):
     return end
 
 
-def read_tasks(lines):
-    tasks, ids, fenced = [], set(), set()
-    fence = None
-    for index, line in enumerate(lines):
-        match = FENCE.match(line.lstrip())
+def scan_lists(lines):
+    entries, protected, ambiguous = {}, set(), set()
+    containers = []
+    fence, code_indent = None, None
+    blank = True
+    for index, original in enumerate(lines):
+        line = original.expandtabs(4)
+        if not line.strip():
+            blank = True
+            continue
+        indent = len(line) - len(line.lstrip(" "))
         if fence:
-            fenced.add(index)
-            if match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
-                fence = None
-        elif match:
-            fenced.add(index)
-            fence = match[1]
-    for index, line in enumerate(lines):
-        if index in fenced or not (match := CHECKBOX.fullmatch(line)):
+            base, marker = fence
+            if indent >= base:
+                protected.add(index)
+                match = FENCE.match(line[base:])
+                if match and match[1][0] == marker[0] and len(match[1]) >= len(marker) and not match[2].strip():
+                    fence = None
+                blank = False
+                continue
+            fence = None
+        if code_indent is not None and indent >= code_indent:
+            protected.add(index)
+            blank = False
             continue
-        indent = len(match[1])
-        parent = next((task for task in reversed(tasks) if task.start < index < task.end), None)
-        if indent >= (len(parent.indent) if parent else 0) + 4:
+        code_indent = None
+        while containers and indent < containers[-1]:
+            containers.pop()
+        base = containers[-1] if containers else 0
+        if indent >= base + 4:
+            if blank:
+                code_indent = base + 4
+                protected.add(index)
+            elif TASK_LIKE.match(line):
+                ambiguous.add(index)
+            blank = False
             continue
-        end = task_end(lines, index, indent)
-        text = match[4].strip()
+        if match := FENCE.match(line[base:]):
+            protected.add(index)
+            fence = (base, match[1])
+        elif match := LIST_ITEM.fullmatch(line):
+            padding = match.start(4)
+            if len(match[3]) > 4:
+                if TASK_LIKE.match(line):
+                    ambiguous.add(index)
+            else:
+                containers.append(padding)
+                checkbox = CHECKBOX.fullmatch(match[4])
+                if checkbox and checkbox[2] and checkbox[2].strip():
+                    original_item = LIST_ITEM.fullmatch(original)
+                    entries[index] = (indent, padding, original_item.start(4) + 1, checkbox[1], checkbox[2].strip())
+                elif TASK_LIKE.match(line):
+                    ambiguous.add(index)
+        elif TASK_LIKE.match(line):
+            ambiguous.add(index)
+        blank = False
+    return entries, protected, ambiguous
+
+
+def read_tasks(lines):
+    tasks, ids = [], set()
+    entries, protected, ambiguous = scan_lists(lines)
+    normalized = [line.expandtabs(4) for line in lines]
+    code_checkboxes = {index for index in protected if TASK_LIKE.match(normalized[index])}
+    for index, (indent, padding, mark, state, text) in entries.items():
+        end = task_end(normalized, index, indent)
         explicit = TASK_ID.match(text)
         task_id = explicit[1] if explicit else "tarea-" + fingerprint(text)[:12]
         if task_id.casefold() in ids:
             raise KBError(f"El identificador {task_id} se repite. Asigna IDs distintos a las tareas.")
         ids.add(task_id.casefold())
-        padding = " " * (indent + len(match[2]) + 1)
         fields = {}
         for number in range(index + 1, end):
-            if number in fenced or not lines[number].startswith(padding):
+            line = normalized[number]
+            if number in protected or not line.startswith(" " * padding):
                 continue
-            label, separator, value = lines[number][len(padding):].partition(":")
+            label, separator, value = line[padding:].partition(":")
             if separator and label in ("Resumen", "Evidencia"):
                 if label in fields:
                     raise KBError(f"{task_id} contiene más de un campo {label.lower()}.")
                 fields[label] = (number, value.strip())
         tasks.append(Task(
-            task_id, index, end, padding, match[3] != " ",
+            task_id, index, end, " " * padding, mark, state != " ",
             fields.get("Resumen", (None, None))[1], fields.get("Evidencia", (None, None))[1],
             tuple(number for number, _ in fields.values()),
+            any(index < position < end for position in ambiguous),
+            any(index < position < end for position in code_checkboxes),
         ))
     return tasks
 
@@ -94,25 +147,66 @@ def valid_summary(value):
     return valid_label(value) and len(value) <= SUMMARY_LIMIT
 
 
-def review_tasks(lines, tasks, limit, max_chars):
+def normalize_empty_marker(lines):
+    _, protected, ambiguous = scan_lists(lines)
+    open_tasks = any(not task.closed for task in read_tasks(lines)) or bool(ambiguous)
+    markers = {index for index, line in enumerate(lines) if line == EMPTY_TODO and index not in protected}
+    keep = min(markers) if markers and not open_tasks else None
+    body = "\n".join(line for index, line in enumerate(lines) if index not in markers or index == keep)
+    if not open_tasks and keep is None:
+        body = body.rstrip() + "\n\n" + EMPTY_TODO
+    return body
+
+
+def review_page(block, task_id, offset, max_chars, identified):
+    remaining = block[offset:]
+    if len(remaining) < max_chars:
+        print(remaining)
+        return
+    if len(remaining) == max_chars:
+        print(remaining, end="")
+        return
+    label = "" if identified else task_id + " "
+    room = max_chars - len(f"\n[{label}+{offset + max_chars}]\n")
+    if room > 0:
+        print(remaining[:room] + f"\n[{label}+{offset + room}]")
+    else:
+        print("…", end="")
+
+
+def review_tasks(lines, tasks, limit, max_chars, offset, identified):
     if not tasks:
         print("No hay tareas cerradas sin resumen.\n"[:max_chars], end="")
         return
     blocks = [f"[{task.id}]\n" + "\n".join(lines[task.start:task.end]) for task in tasks[:limit]]
+    if offset is not None or len(blocks[0]) >= max_chars:
+        if offset is not None and offset >= len(blocks[0]):
+            raise KBError("El desplazamiento queda fuera de esta tarea.")
+        review_page(blocks[0], tasks[0].id, offset or 0, max_chars, identified)
+        return
     full = "\n\n".join(blocks) + "\n"
     if len(tasks) <= limit and len(full) <= max_chars:
         print(full, end="")
         return
-    notice = "… Quedan tareas o fragmentos por revisar." if max_chars >= 80 else "…"
-    room = max_chars - len(notice) - 2
-    if room > 0:
-        print("\n\n".join(blocks)[:room].rstrip() + "\n" + notice + "\n", end="")
+    notice = "… Quedan tareas por revisar.\n"
+    if len(blocks[0]) + len(notice) + 2 > max_chars:
+        notice = "…\n"
+    visible = []
+    length = len(notice)
+    for block in blocks:
+        if length + len(block) + 2 > max_chars:
+            break
+        visible.append(block)
+        length += len(block) + 2
+    if visible:
+        print("\n\n".join(visible) + "\n\n" + notice, end="")
     else:
-        print(notice, end="")
+        review_page(blocks[0], tasks[0].id, 0, max_chars, identified)
 
 
-def summarize_task(root, doc, raw, lines, task, args):
-    if not task.closed:
+def save_task_summary(root, doc, raw, lines, task, args):
+    closing = args.action == "close"
+    if not closing and not task.closed:
         raise KBError("Solo se pueden resumir tareas cerradas.")
     summary = args.summary.strip()
     evidence = args.evidence.strip() if args.evidence is not None else task.evidence
@@ -122,24 +216,34 @@ def summarize_task(root, doc, raw, lines, task, args):
     fields = [task.indent + "Resumen: " + summary]
     if evidence:
         fields.append(task.indent + "Evidencia: " + evidence)
+    if closing and not task.closed:
+        line = lines[task.start]
+        lines[task.start] = line[:task.checkbox] + "x" + line[task.checkbox + 1:]
     lines[task.start + 1:task.start + 1] = fields
     data = {**doc.metadata, "updated": dt.date.today().isoformat()}
-    content = render_document(data, "\n".join(lines))
+    content = render_document(data, normalize_empty_marker(lines))
     check_secrets(content)
     write_text(root, doc.path, content, raw)
-    print(f"Resumen guardado · {task.id}.")
+    action = "Tarea cerrada y resumen guardado" if closing and not task.closed else "Resumen guardado"
+    print(f"{action} · {task.id}.")
 
 
 def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, args):
+    blocked = [task for task in selected if task.closed and (task.ambiguous or task.code_checkboxes)]
+    if args.id and blocked:
+        raise KBError(f"{blocked[0].id} contiene casillas que requieren revisión manual. La tarea se conserva.")
     eligible = [
         task for task in selected
         if task.closed and valid_summary(task.summary)
         and (task.evidence is None or valid_label(task.evidence))
+        and not task.ambiguous and not task.code_checkboxes
         and not any(task.start < other.start < task.end for other in tasks)
     ]
     if args.id and len(eligible) != len(selected):
         raise KBError("Cada tarea seleccionada debe estar cerrada, tener un resumen válido y tener sus subtareas ya archivadas.")
     if not eligible:
+        if blocked:
+            print("Se conservan tareas con casillas que requieren revisión manual.")
         print("No hay tareas cerradas con resumen válido y listas para archivar.")
         return
     if args.id and len(eligible) > args.limit:
@@ -165,9 +269,7 @@ def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, ar
     }
     history = render_document(data, "# Tareas archivadas\n\n" + contents)
     removed = {number for task in batch for number in range(task.start, task.end)}
-    remaining = "\n".join(line for number, line in enumerate(lines) if number not in removed)
-    if not read_tasks(remaining.splitlines()):
-        remaining = remaining.rstrip() + "\n\nNo hay tareas abiertas."
+    remaining = normalize_empty_marker([line for number, line in enumerate(lines) if number not in removed])
     history_link = f"[Historial de tareas](../../knowledge/{args.project}/history/)"
     if history_link not in remaining:
         remaining = remaining.rstrip() + "\n\n" + history_link
@@ -192,6 +294,8 @@ def archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, ar
     payload = [(name, fingerprint(before), fingerprint(after)) for name, (before, after) in changes.items()]
     digest = fingerprint(json.dumps([fingerprint(config_raw), payload]))
     preview = f"Archivo del lote · {path}\n\n{contents}\n\nHuella del archivado: {digest}\n"
+    if blocked:
+        preview = "Se conservan tareas con casillas que requieren revisión manual.\n" + preview
     if len(preview) > args.max_chars:
         raise KBError("La vista previa supera el presupuesto. Selecciona menos tareas.")
     print(preview, end="")
@@ -232,8 +336,13 @@ def todo_command(root, config, config_raw, args):
     lines = doc.body.splitlines()
     tasks = read_tasks(lines)
     selected = select_tasks(tasks, args.id)
-    if args.action == "summarize":
-        summarize_task(root, doc, raw, lines, selected[0], args)
+    if args.action in ("close", "summarize"):
+        task = selected[0]
+        if args.action == "close" and (
+            task.ambiguous or any(task.start < other.start < task.end and not other.closed for other in tasks)
+        ):
+            raise KBError(f"{task.id} contiene subtareas abiertas o casillas que requieren revisión manual.")
+        save_task_summary(root, doc, raw, lines, task, args)
         return
     settings = config["retrieval"]
     for key, default in (("limit", settings["max_documents"]), ("max_chars", settings["max_chars"])):
@@ -243,7 +352,10 @@ def todo_command(root, config, config_raw, args):
         elif value > default and not settings["allow_explicit_override"]:
             raise KBError("La configuración no permite ampliar el presupuesto.")
     if args.action == "review":
+        identified = bool(args.id and len(args.id) == 1)
+        if args.offset is not None and (not identified or args.offset < 0):
+            raise KBError("Usa --offset con un solo --id y un desplazamiento de cero o más caracteres.")
         review_tasks(lines, [task for task in selected if task.closed and not valid_summary(task.summary)],
-                     args.limit, args.max_chars)
+                     args.limit, args.max_chars, args.offset, identified)
     else:
         archive_tasks(root, config, config_raw, doc, raw, lines, tasks, selected, args)

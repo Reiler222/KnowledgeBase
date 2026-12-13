@@ -478,16 +478,19 @@ def build_parser():
     todo = subcommands(commands.add_parser("todo", help="revisa y archiva tareas completadas"), "action")
     review = todo.add_parser("review", help="muestra tareas cerradas que aún necesitan un resumen")
     summarize = todo.add_parser("summarize", help="asocia un resumen a una tarea cerrada")
+    close = todo.add_parser("close", help="cierra una tarea y guarda su resumen y evidencia")
     archive = todo.add_parser("archive", help="prepara o archiva un lote de tareas resumidas")
-    for command in (review, summarize, archive):
+    for command in (review, summarize, close, archive):
         command.add_argument("--project", required=True, metavar="PROJECT_ID")
     for command in (review, archive):
         command.add_argument("--id", action="append", metavar="ID", help="selecciona tareas por ID")
         command.add_argument("--limit", type=positive_int, metavar="N", help="tamaño del lote")
         command.add_argument("--max-chars", type=positive_int, metavar="N", help="presupuesto de salida")
-    summarize.add_argument("--id", required=True, nargs=1, metavar="ID")
-    summarize.add_argument("--summary", required=True, metavar="TEXT", help="resultado breve de la tarea")
-    summarize.add_argument("--evidence", metavar="REFERENCE", help="referencia de apoyo")
+    review.add_argument("--offset", type=int, metavar="N", help="continúa la lectura de una tarea en este carácter")
+    for command in (summarize, close):
+        command.add_argument("--id", required=True, nargs=1, metavar="ID")
+        command.add_argument("--summary", required=True, metavar="TEXT", help="resultado breve de la tarea")
+        command.add_argument("--evidence", metavar="REFERENCE", help="referencia de apoyo")
     mode = archive.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="muestra el lote sin escribir")
     mode.add_argument("--approve", metavar="HASH", help="autoriza archivar un lote revisado")

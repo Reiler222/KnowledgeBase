@@ -84,11 +84,11 @@ Si ya comprobaste la autorización o conoces una ruta intermedia, reutilízala. 
 
 ### Archivar tareas cerradas
 
-`todo review --project ID` muestra una selección acotada de tareas cerradas que aún necesitan un resumen. Usa `--id TAREA` para revisar una concreta. Puedes dar a las tareas un ID en negrita al principio de la línea, como `**KB-17**`. La CLI deriva un ID del título si falta.
+`todo review --project ID` muestra tareas cerradas pendientes de resumen. Usa `--id TAREA` para revisar una concreta. Si aparece `[TAREA +120]` o `[+120]`, continúa con `--id TAREA --offset 120` dentro del presupuesto acumulado. Puedes dar a las tareas un ID en negrita al principio de la línea, como `**KB-17**`. La CLI deriva un ID del título si falta. Al añadir una tarea abierta, retira el aviso «No hay tareas abiertas.» si aparece.
 
-`todo summarize --project ID --id TAREA --summary 'Resultado breve'` asocia el resultado a la tarea. Intenta usar entre 80 y 150 caracteres y añade `--evidence REFERENCIA` cuando proceda. El formato Markdown admite los campos indentados `Resumen:` y `Evidencia:` en la propia tarea.
+`todo close --project ID --id TAREA --summary 'Resultado breve'` cierra la tarea y guarda el resultado en una operación. `todo summarize` permite completar el resumen de una tarea ya cerrada. Intenta usar entre 80 y 150 caracteres y añade `--evidence REFERENCIA` cuando proceda. El formato Markdown admite los campos indentados `Resumen:` y `Evidencia:` en la propia tarea.
 
-`todo archive --project ID --id TAREA --dry-run` muestra el resumen, el archivo de destino y la huella. Repite la selección con `--approve HUELLA` para retirarla del TODO y guardar el resumen en un archivo nuevo bajo `knowledge/ID/history/`. Puedes repetir `--id` para formar un lote. Las tareas abiertas y las que aún necesitan resumen siguen en el TODO. Archiva las subtareas antes de su tarea padre. Git conserva el detalle de las versiones anteriores.
+`todo archive --project ID --id TAREA --dry-run` muestra el resumen, el archivo de destino y la huella. Repite la selección con `--approve HUELLA` para retirarla del TODO y guardar el resumen en un archivo nuevo bajo `knowledge/ID/history/`. Puedes repetir `--id` para formar un lote. Las tareas abiertas y las que aún necesitan resumen siguen en el TODO. Archiva las subtareas antes de su tarea padre. Si quedan casillas ambiguas o ejemplos de código con casillas en su interior, la tarea se conserva para revisión manual. Git conserva el detalle de las versiones anteriores.
 
 ## Metadatos
 

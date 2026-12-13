@@ -541,6 +541,101 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.cli("todo", "review", "--project", "demo", "--id", "FANTASMA", ok=False)
         self.cli("todo", "review", "--project", "demo", "--id", "CODIGO", ok=False)
 
+    def test_todo_review_offsets_continue_without_repeating_characters(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        path.write_text(path.read_text() + "\n- [x] **EXTENSA** " + "Información útil. " * 11 + "\n")
+        command = ("todo", "review", "--project", "demo", "--id", "EXTENSA")
+        whole = self.cli(*command).stdout.removesuffix("\n")
+        result = ""
+        offset = 0
+        while offset < len(whole):
+            page = self.cli(*command, "--max-chars", "53", "--offset", str(offset)).stdout
+            self.assertLessEqual(len(page), 53)
+            continuation = re.search(r"\n\[\+(\d+)\]\n$", page)
+            if not continuation:
+                result += page.removesuffix("\n")
+                break
+            result += page[:continuation.start()]
+            offset = int(continuation[1])
+            self.assertEqual(offset, len(result))
+        self.assertEqual(result, whole)
+        self.assertEqual(self.cli(*command, "--max-chars", "1", "--offset", "53").stdout, "…")
+        self.cli(*command, "--offset", "1000", ok=False)
+        self.cli("todo", "review", "--project", "demo", "--offset", "1", ok=False)
+
+    def test_todo_close_updates_summary_and_keeps_one_empty_marker_across_cycles(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        marker = "No hay tareas abiertas."
+        path.write_text(path.read_text() + (
+            f"\n{marker}\n\n{marker}\n\n- [ ] **PRIMERA** La primera tarea.\n"
+            "- [ ] **SEGUNDA** La segunda tarea.\n"
+        ))
+        command = ("todo", "close", "--project", "demo")
+        before = path.read_text()
+        self.cli(*command, "--id", "PRIMERA", "--summary", "  ", ok=False)
+        self.cli(*command, "--id", "AUSENTE", "--summary", "Resumen válido.", ok=False)
+        self.assertEqual(path.read_text(), before)
+        self.cli(*command, "--id", "PRIMERA", "--summary", "Primer resultado.", "--evidence", "Prueba inicial")
+        self.assertIn("- [x] **PRIMERA**", path.read_text())
+        self.assertNotIn(marker, path.read_text())
+        self.cli(*command, "--id", "PRIMERA", "--summary", "Resultado actualizado.")
+        self.assertNotIn("Primer resultado.", path.read_text())
+        self.assertIn("Evidencia: Prueba inicial", path.read_text())
+        self.cli(*command, "--id", "SEGUNDA", "--summary", "Segunda tarea cerrada.")
+        self.assertEqual(path.read_text().count(marker), 1)
+
+        archive = ("todo", "archive", "--project", "demo", "--id")
+        for task_id in ("PRIMERA", "SEGUNDA"):
+            preview = self.cli(*archive, task_id, "--dry-run").stdout
+            digest = re.search(r"Huella del archivado: ([a-f0-9]{64})", preview)[1]
+            self.cli(*archive, task_id, "--approve", digest)
+            self.assertEqual(path.read_text().count(marker), 1)
+            self.assertEqual(path.read_text().count("[Historial de tareas]"), 1)
+        path.write_text(path.read_text() + "\n- [ ] **TERCERA** Otra tarea.\n- [ ] **CUARTA** Sigue abierta.\n")
+        self.cli(*command, "--id", "TERCERA", "--summary", "Se cerró la primera tarea del nuevo ciclo.")
+        self.assertNotIn(marker, path.read_text())
+        self.assertIn("[Historial de tareas]", path.read_text())
+
+    def test_todo_preserves_ordered_subtasks_and_checkbox_like_code(self):
+        self.register()
+        self.cli("project", "new", "demo")
+        path = self.repo / "projects/demo/TODO.md"
+        path.write_text(path.read_text() + (
+            "\n- [x] **PADRE** Contiene tareas anidadas.\n"
+            "    1. Subgrupo ordenado.\n"
+            "       - [ ] **NIETA** Pendiente en un grupo sin casilla.\n"
+            "    2. [ ] **ORDENADA** Subtarea de cuatro espacios.\n"
+            "- [x] **DUDOSA** El texto ambiguo debe quedarse en el TODO.\n"
+            "      - [ ] **AMBIGUA** Casilla con sangría fuera de una lista confirmada.\n"
+            "- [x] **COMPUESTA** Conserva las casillas con varios marcadores en una línea.\n"
+            "  - - [ ] **EN-LINEA** Subtarea de una lista compuesta.\n"
+            "- [x] **CODIGO-PADRE** Conserva el ejemplo indentado.\n\n"
+            "      - [x] **EJEMPLO** Casilla de código.\n"
+        ))
+        summarize = ("todo", "summarize", "--project", "demo", "--id")
+        for task_id in ("PADRE", "DUDOSA", "COMPUESTA", "CODIGO-PADRE"):
+            self.cli(*summarize, task_id, "--summary", "Resultado preparado para revisión.")
+        archive = ("todo", "archive", "--project", "demo", "--id")
+        close = ("todo", "close", "--project", "demo", "--id")
+        before = path.read_text()
+        self.assertIn("subtareas", self.cli(*close, "PADRE", "--summary", "Cierre", ok=False).stderr)
+        self.assertIn("subtareas", self.cli(*archive, "PADRE", "--dry-run", ok=False).stderr)
+        for task_id in ("DUDOSA", "COMPUESTA", "CODIGO-PADRE"):
+            self.assertIn("revisión manual", self.cli(*archive, task_id, "--dry-run", ok=False).stderr)
+        for task_id in ("AMBIGUA", "EN-LINEA", "EJEMPLO"):
+            self.cli(*close, task_id, "--summary", "Cierre inválido.", ok=False)
+        self.assertEqual(path.read_text(), before)
+        for task_id in ("NIETA", "ORDENADA"):
+            self.cli(*close, task_id, "--summary", "Subtarea cerrada.")
+        self.assertIn("       - [x] **NIETA**", path.read_text())
+        self.assertIn("    2. [x] **ORDENADA**", path.read_text())
+        self.assertIn("      - [x] **EJEMPLO** Casilla de código.", path.read_text())
+        self.cli(*archive, "PADRE", "--dry-run", ok=False)
+
     def test_todo_archive_is_reviewed_and_cannot_overwrite_or_lose_tasks(self):
         self.register()
         self.cli("project", "new", "demo")

@@ -13,6 +13,6 @@ Por necesidad de información, cuenta hasta tres documentos de conocimiento, cua
 
 Al cerrar un hito significativo, puedes preparar una propuesta local con `pending add`. Usa `pending review` para revisar fuente y motivo, y `pending consolidate --dry-run` para preparar el diff. Tras la autorización explícita de la huella, aplica el lote y valida. Publica únicamente los pasos Git autorizados, según la [política del proyecto](../README.md).
 
-Resume las tareas cerradas por ID en la sesión que las completa. Si falta contexto, usa `todo review` para obtener un lote pequeño. Revisa la vista previa de `todo archive --dry-run` y solicita aprobación de la huella antes de aplicarlo.
+Usa `todo close` para cerrar y resumir la tarea por ID en la misma sesión. Si hace falta recuperar una tarea extensa, usa `todo review` y sigue el desplazamiento con `--offset` dentro del presupuesto acumulado. Revisa la vista previa de `todo archive --dry-run` y solicita aprobación de la huella antes de aplicarlo.
 
 Si los permisos actuales impiden acceder a KnowledgeBase, explica qué ruta u operación no está disponible. Continúa con el contexto disponible y, si aporta valor, entrega una propuesta Markdown para que el usuario la integre desde KnowledgeBase. El flujo funciona con los mecanismos de permisos habituales de VSCode y Codex.
